@@ -341,14 +341,21 @@ def summary(c, v, w, s, workbench):
         if r["status"] == "to_date"
         else "未结"
     )
-    synth = c.execute("SELECT 1 FROM config WHERE key='synthetic_quarter'").fetchone()
-    body = toolbar(d, "/", ("合成家庭账本 · " if synth else "") + mode + " · 人民币")
+    synth = c.execute(
+        "SELECT 1 FROM config WHERE key='synthetic_quarter' OR (key='book_mode' AND value='synthetic')"
+    ).fetchone()
+    body = toolbar(
+        d, "/", ("合成家庭账本 · " if synth else "家庭账本 · ") + mode + " · 人民币"
+    )
     body += cards(
         [
             ("家庭净资产", yuan(w["net_asset_minor"])),
             ("本期结余", yuan(r["surplus_minor"])),
             ("本期净支出", yuan(r["expense_minor"])),
-            ("可用储备", yuan(s["available_minor"])),
+            (
+                "账面储备（待核）" if s["coverage_issues"] else "可用储备",
+                yuan(s["available_minor"]),
+            ),
         ]
     )
     body += issues(w["issues"])
@@ -413,6 +420,7 @@ def net_worth(w, v):
     for name, k in [
         ("投资净变化（已扣净入金）", "investment_change_ex_flow_minor"),
         ("直接投资收入", "direct_investment_income_minor"),
+        ("期内新增账户期初净额", "opening_equity_minor"),
         ("非投资重估", "revaluation_change_minor"),
         ("未解释差额", "unexplained_minor"),
     ]:
@@ -435,7 +443,7 @@ def net_worth(w, v):
             continue
         body += section(
             "投资账户 · " + k,
-            f'<p class="sub">{safe(snap["source"])} · {snap["as_of"]} · 修订 {snap["revision"]}</p>'
+            f'<p class="sub">{safe(snap["source"])} · {snap["as_of"]} · 修订 {snap["revision"]} · {safe(snap["currency"])} · {safe(snap["quality"])} · {safe(x.get("valuation_at") or "仅有账单日期")}</p>'
             + table(
                 ["现金", "证券市值", "融资", "券商净值"],
                 [
@@ -466,6 +474,8 @@ def scenario_page(v, d, inputs):
             ("可支撑月数", v["months"] or "待估"),
         ]
     ) + issues([reason] if reason else [])
+    cover = v["statement_coverage"]
+    body += f"<p>截止日已对平 {cover['reconciled_accounts']} / {cover['expected_accounts']} 个应核账户。</p>"
     body += section("付款计划", payments(v["obligations"], d))
     controls = ""
     for k, title in [

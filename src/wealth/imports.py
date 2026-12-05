@@ -47,7 +47,7 @@ def classify(c, r):
         need(r.get("essential", "") in ("", "0", "1"), "必要性须为 0 或 1")
         return r["category"], int(r["essential"]) if r.get("essential") else None, None
     rules = c.execute(
-        "SELECT * FROM rule WHERE instr(?,pattern)>0 ORDER BY priority DESC,id",
+        "SELECT * FROM rule WHERE instr(?,pattern)>0 AND NOT EXISTS (SELECT 1 FROM config WHERE key='disabled_rule:'||rule.id) ORDER BY priority DESC,id",
         (r["description"],),
     ).fetchall()
     if rules:
@@ -168,6 +168,13 @@ def economic(c, profile, r):
         family, leg = "refund", "refund"
     elif kind in ("transfer", "card_payment"):
         need(ref and peer != profile and lookup(c, peer), "互转需要配对号与另一账户")
+        if kind == "card_payment":
+            need(
+                {lookup(c, profile)["kind"], lookup(c, peer)["kind"]}
+                == {"asset", "liability"}
+                and (lookup(c, profile)["kind"] == "liability") == (n > 0),
+                "还卡须从资产账户转出并冲减卡债",
+            )
         related = c.execute(
             """SELECT r.leg,r.amount,p.account,r.journal_id FROM relation r JOIN posting p ON p.journal_id=r.journal_id
         WHERE r.kind='transfer' AND r.ref=? AND p.account<>'_transit'""",
@@ -248,6 +255,7 @@ def economic(c, profile, r):
                 (kind == "loan" and n > 0) or (kind == "repay" and n < 0),
                 "贷款方向错误",
             )
+            need(lookup(c, profile)["kind"] == "asset", "贷款收付须使用资产账户")
             interest = r.get("interest_minor", 0)
             need(
                 type(interest) is int
@@ -256,7 +264,15 @@ def economic(c, profile, r):
                 "还款拆分无效",
             )
             if kind == "repay":
-                need(-n - interest <= -balance(c, peer, d), "偿还本金超过当日欠款")
+                future = c.execute(
+                    """SELECT max(movement) FROM (SELECT sum(sum(p.amount)) OVER (ORDER BY j.day) AS movement
+                    FROM posting p JOIN journal j ON j.id=p.journal_id WHERE p.account=? AND j.day>? GROUP BY j.day)""",
+                    (peer, d),
+                ).fetchone()[0]
+                need(
+                    -n - interest <= -balance(c, peer, d) - max(0, future or 0),
+                    "偿还本金超过当日或后续可偿欠款",
+                )
             other = [line(peer, -n - interest)] if -n != interest else []
             if interest:
                 other.append(line("_expense", interest, "利息", 1))
@@ -524,7 +540,11 @@ def reclassify(c, ident, category, essential, reason):
         (ident,),
     ).fetchone()
     need(
-        p and reason.strip() and category and essential in ("0", "1"),
+        p
+        and p["amount"] > 0
+        and reason.strip()
+        and category
+        and essential in ("0", "1"),
         "缺原费用行、分类或依据",
     )
     need(
@@ -534,6 +554,17 @@ def reclassify(c, ident, category, essential, reason):
         ).fetchone(),
         "该行已重分类；继续调整请指定新费用行",
     )
+    purchase = c.execute(
+        "SELECT ref FROM relation WHERE journal_id=? AND kind IN ('purchase','purchase_class')",
+        (p["journal_id"],),
+    ).fetchone()
+    if purchase:
+        need(
+            not c.execute(
+                "SELECT 1 FROM relation WHERE kind='refund' AND ref=?", (purchase[0],)
+            ).fetchone(),
+            "原单已有退款，须联合复核原购与退款的分类",
+        )
     jid = post(
         c,
         p["day"],
@@ -544,10 +575,6 @@ def reclassify(c, ident, category, essential, reason):
         ],
         str(ident),
     )
-    purchase = c.execute(
-        "SELECT ref FROM relation WHERE journal_id=? AND kind IN ('purchase','purchase_class')",
-        (p["journal_id"],),
-    ).fetchone()
     if purchase:
         c.execute(
             "INSERT INTO relation VALUES('purchase_class',?,?,0,'classification')",

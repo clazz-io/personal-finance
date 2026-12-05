@@ -35,7 +35,10 @@
   "plan_reviews": [
     {
       "as_of": "2026-04-30",
-      "basis": "合成家庭账户清单及完整还款日程核对"
+      "basis": "合成家庭账户清单及完整还款日程核对",
+      "broker_cash_reserved": {
+        "broker-demo": 40000
+      }
     }
   ]
 }

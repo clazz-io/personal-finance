@@ -328,6 +328,36 @@ def workspace(c, m, csrf, sample=None):
                 "确认分类",
             )
         body += section("已入账待分类费用", controls)
+    classified = c.execute(
+        """SELECT p.id,p.category,p.amount,j.day FROM posting p JOIN journal j ON j.id=p.journal_id
+        WHERE p.account='_expense' AND p.amount>0 AND p.category<>'待分类支出' AND j.day BETWEEN ? AND ? AND NOT EXISTS(
+        SELECT 1 FROM journal r WHERE r.kind='reclassify' AND r.reference=CAST(p.id AS TEXT)) ORDER BY j.day DESC,p.id""",
+        (start, end),
+    ).fetchall()
+    if classified:
+        choices = [
+            (
+                str(x["id"]),
+                f"#{x['id']} · {x['day']} · {x['category']} · {yuan(x['amount'])}",
+            )
+            for x in classified
+        ]
+        body += (
+            "<details><summary>纠正已入账费用的分类</summary>"
+            + form(
+                "classify",
+                m,
+                csrf,
+                "<label>费用行"
+                + options("id", choices)
+                + "</label>"
+                + field("category", "正确类别", required=True)
+                + options("essential", [("1", "必要"), ("0", "可选")])
+                + field("reason", "纠正依据", required=True),
+                "保存分类并生成建议",
+            )
+            + "</details>"
+        )
     matches = reports.payment_matches(c, m)
     if matches:
         controls = ""
@@ -347,7 +377,8 @@ def workspace(c, m, csrf, sample=None):
     stored = {
         x["account"]: x
         for x in c.execute(
-            "SELECT * FROM statement WHERE start=? AND end=?", (start, end)
+            "SELECT * FROM statement WHERE start>=? AND end=? ORDER BY start",
+            (start, end),
         )
     }
     example = {}
@@ -400,7 +431,13 @@ def workspace(c, m, csrf, sample=None):
         "inventory-review",
         m,
         csrf,
-        field("basis", "核对家庭全部现金、负债及付款计划的依据", required=True),
+        field("basis", "核对家庭全部现金、负债及付款计划的依据", required=True)
+        + "".join(
+            field(
+                "margin_" + a, a + " 券商账户内已核实专用于还融资的可用现金（元）", ""
+            )
+            for a in settings.get(c, "investment_accounts", [])
+        ),
         "确认本期盘点",
     )
     body += section(
@@ -560,6 +597,7 @@ def register(app, path, enabled):
                     funding = f.get("funding", "")
                     bill = exports.read(
                         raw,
+                        ledger=c,
                         month=m,
                         bindings=settings.profile(c, profile).get("bindings", {})
                         | exports.funding_map(funding.splitlines()),
@@ -703,7 +741,13 @@ def register(app, path, enabled):
                             if ident.startswith("proposal:"):
                                 c.execute("DELETE FROM config WHERE key=?", (ident,))
                             else:
-                                c.execute("DELETE FROM rule WHERE id=?", (ident,))
+                                db.need(
+                                    c.execute(
+                                        "SELECT 1 FROM rule WHERE id=?", (ident,)
+                                    ).fetchone(),
+                                    "未知规则",
+                                )
+                                settings.put(c, "disabled_rule:" + ident, True)
                             db.audit(c, "rule_removed", {"id": ident})
                         elif action == "inventory-review":
                             reports.record_statements(
@@ -711,7 +755,17 @@ def register(app, path, enabled):
                                 {
                                     "statements": [],
                                     "plan_reviews": [
-                                        {"as_of": end, "basis": f["basis"]}
+                                        {
+                                            "as_of": end,
+                                            "basis": f["basis"],
+                                            "broker_cash_reserved": {
+                                                a: db.minor(f["margin_" + a])
+                                                for a in settings.get(
+                                                    c, "investment_accounts", []
+                                                )
+                                                if f.get("margin_" + a)
+                                            },
+                                        }
                                     ],
                                 },
                             )

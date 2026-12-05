@@ -15,6 +15,14 @@ def check():
     manifest_path = "scripts/synthetic-digests.json"
     manifest = json.loads(git("show", ":" + manifest_path))
     errors = []
+    seen = set()
+    if not isinstance(manifest, dict) or any(
+        not isinstance(d, str)
+        or not re.fullmatch("[a-f0-9]{64}", d)
+        or not k.startswith("src/wealth/examples/synthetic/")
+        for k, d in manifest.items()
+    ):
+        return [manifest_path]
     for raw in git("ls-files", "--stage", "-z").split(b"\0"):
         if not raw:
             continue
@@ -27,6 +35,7 @@ def check():
             continue
         data = git("cat-file", "blob", oid.decode())
         if name.startswith("src/wealth/examples/synthetic/"):
+            seen.add(name)
             if manifest.get(name) != hashlib.sha256(data).hexdigest():
                 errors.append(name)
             continue
@@ -65,11 +74,13 @@ def check():
             forbidden
             or b"\x00" in data
             or re.search(
-                rb"(?:gh[pousr]_[A-Za-z0-9]{24,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?<!\d)62\d{14,17}(?!\d))",
+                rb"(?:gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,}|/(?:Users|home)/[a-zA-Z0-9_.-]+/|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?<!\d)62\d{14,17}(?!\d))",
                 data,
             )
         ):
             errors.append(name)
+    if set(manifest) != seen:
+        errors.append(manifest_path)
     return errors
 
 

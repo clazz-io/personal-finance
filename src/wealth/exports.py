@@ -8,6 +8,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
@@ -501,8 +502,36 @@ def deposit(r, m):
     }
 
 
-def read(raw, *, month=None, bindings=None):
+def sample_digest(raw):
+    # Browser textarea submission uses CRLF; a file picker preserves bytes.
+    return db.digest(raw if raw.startswith(b"PK") else raw.replace(b"\r\n", b"\n"))
+
+
+@lru_cache(maxsize=1)
+def bundled_statements():
+    root = Path(__file__).with_name("examples") / "synthetic"
+    return {
+        sample_digest(p.read_bytes())
+        for p in root.glob("*/*")
+        if p.suffix in {".csv", ".xlsx"}
+    }
+
+
+def read(raw, *, month=None, bindings=None, ledger=None):
     db.need(0 < len(raw) <= LIMIT, "账单为空或超过 8 MB")
+    if ledger is not None:
+        mode = ledger.execute(
+            "SELECT value FROM config WHERE key='book_mode'"
+        ).fetchone()
+        demo = bool(
+            mode
+            and mode[0] == "synthetic"
+            or ledger.execute(
+                "SELECT 1 FROM config WHERE key='synthetic_quarter'"
+            ).fetchone()
+        )
+        known = sample_digest(raw) in bundled_statements()
+        db.need(demo == known, "演示库只导入随包合成账单，家庭库只导入独立来源账单")
     if month:
         db.bounds(month)
     result = None
@@ -584,8 +613,8 @@ def read(raw, *, month=None, bindings=None):
             if month and row["booked_on"][:7] != month:
                 outside += 1
                 continue
-            if src == "card":
-                last = val(r, "卡号末四位", "卡号后四位", "卡号")
+            if src in ("card", "debit"):
+                last = val(r, "卡号末四位", "卡号后四位", "卡号", "本方账号")
                 if last:
                     cards.add(norm(last)[-4:])
             row["_line"] = n

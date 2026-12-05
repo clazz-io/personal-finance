@@ -73,6 +73,103 @@ class Preflight(unittest.TestCase):
             c.execute("UPDATE statement SET closing=closing+1")
             self.assertTrue(reports.reserve(c, "2026-04-30", 1)["coverage_issues"])
 
+    def test_backdated_principal_cannot_overpay_later_and_no_partial_post(self):
+        c = self.c
+        db.setup(
+            c,
+            {
+                "accounts": [
+                    dict(id="bank", kind="asset", opening_day="2026-07-31"),
+                    dict(
+                        id="loan",
+                        kind="liability",
+                        opening_day="2026-07-31",
+                        opening_minor=10000,
+                    ),
+                ]
+            },
+        )
+        r = dict(
+            kind="repay",
+            peer="loan",
+            currency="CNY",
+            booked_on="2026-08-20",
+            amount="-100",
+            description="合成还本",
+        )
+        imports.economic(c, "bank", r)
+        with self.assertRaisesRegex(ValueError, "可偿欠款"):
+            imports.economic(c, "bank", dict(r, booked_on="2026-08-10", amount="-1"))
+        before = c.execute("SELECT count(*) FROM journal").fetchone()[0]
+        with self.assertRaises(ValueError):
+            db.post(
+                c,
+                "2026-08-20",
+                "test",
+                [db.line("bank", 100), db.line("missing", -100)],
+            )
+        self.assertEqual(
+            c.execute("SELECT count(*) FROM journal").fetchone()[0], before
+        )
+
+    def test_short_first_statement_is_not_a_full_baseline_month(self):
+        c = self.c
+        db.setup(
+            c,
+            {
+                "accounts": [
+                    dict(
+                        id="bank",
+                        kind="asset",
+                        liquid=True,
+                        statement_required=True,
+                        opening_day="2026-04-30",
+                        opening_minor=100000,
+                    )
+                ]
+            },
+        )
+        for m, start, end, before, after in (
+            ("04", "30", "30", 100000, 100000),
+            ("05", "01", "31", 100000, 90000),
+            ("06", "01", "30", 90000, 80000),
+        ):
+            month = "2026-" + m
+            if before != after:
+                imports.economic(
+                    c,
+                    "bank",
+                    dict(
+                        kind="expense",
+                        currency="CNY",
+                        booked_on=month + "-01",
+                        amount="-100",
+                        description="合成食品",
+                        category="食品",
+                        essential="1",
+                    ),
+                )
+            reports.record_statements(
+                c,
+                {
+                    "statements": [
+                        dict(
+                            account="bank",
+                            start=month + "-" + start,
+                            end=month + "-" + end,
+                            opening_minor=before,
+                            closing_minor=after,
+                        )
+                    ],
+                    "plan_reviews": [
+                        {"as_of": month + "-" + end, "basis": "合成完整盘点"}
+                    ],
+                },
+            )
+            reports.close(c, month)
+        self.assertIsNone(reports.reserve(c, "2026-06-30")["months"])
+        self.assertEqual(reports.reserve(c, "2026-06-30", 10000)["months"], "8.00")
+
     def test_backup_refuses_invalid_ledger_and_public_locations(self):
         dest = self.root / "copy.db"
         self.c.execute(

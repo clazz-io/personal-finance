@@ -39,6 +39,20 @@ def expected(c):
 
 
 def ingest(c, s):
+    mode = c.execute("SELECT value FROM config WHERE key='book_mode'").fetchone()
+    db.need(
+        mode
+        and mode[0] == "synthetic"
+        and s.get("source") == "investment-system.synthetic"
+        and not c.execute(
+            "SELECT 1 FROM config WHERE key=?", ("trust:" + str(s.get("account_ref")),)
+        ).fetchone(),
+        "未受信的快照：真实家庭账本仅接收绑定来源的签名文件",
+    )
+    return store_snapshot(c, s)
+
+
+def store_snapshot(c, s):
     db.need(
         set(s) == FIELDS
         and type(s["schema_version"]) is int
@@ -47,11 +61,16 @@ def ingest(c, s):
     )
     db.need(
         s["account_ref"] in expected(c)
-        and s["source"] == "investment-system.synthetic",
+        and s["source"] in ("investment-system.synthetic", "investment-system.local"),
         "未登记账户或未受信的合成来源",
     )
     db.need(
-        s["currency"] == "CNY" and type(s["revision"]) is int and s["revision"] > 0,
+        (
+            s["currency"] == "CNY"
+            or (s["source"] == "investment-system.local" and s["mode"] == "unavailable")
+        )
+        and type(s["revision"]) is int
+        and s["revision"] > 0,
         "币种或修订号错误",
     )
     db.day(s["as_of"])
@@ -143,6 +162,7 @@ def overview(c, as_of, cutoff=None):
     nav = subtotal
     holdings = {}
     gross = True
+    broker_cash = 0
     securities = 0
     broker_debt = 0
     for account in expected(c):
@@ -153,8 +173,21 @@ def overview(c, as_of, cutoff=None):
         ).fetchone()
         snap = json.loads(row["body"]) if row else None
         holdings[account] = {"snapshot": snap, "digest": row["digest"] if row else None}
+        if row and snap and snap["source"] == "investment-system.local":
+            evidence = c.execute(
+                "SELECT json_extract(details,'$.envelope.valuation_at') FROM audit WHERE action='verified_envelope' AND json_extract(details,'$.digest')=?",
+                (row["digest"],),
+            ).fetchone()
+            holdings[account]["valuation_at"] = evidence[0] if evidence else None
+        book = c.execute("SELECT value FROM config WHERE key='book_mode'").fetchone()
+        synthetic_ok = bool(book and book[0] == "synthetic")
         if (
-            not snap
+            (
+                snap
+                and snap["source"] == "investment-system.synthetic"
+                and not synthetic_ok
+            )
+            or not snap
             or snap["as_of"] != as_of
             or snap["quality"] != "complete"
             or snap["mode"] == "unavailable"
@@ -171,6 +204,7 @@ def overview(c, as_of, cutoff=None):
             issues.append(account + " 缺投资拆分")
             gross = False
         else:
+            broker_cash += snap["cash_minor"]
             securities += snap["securities_market_value_minor"]
             broker_debt += snap["debt_minor"]
             assets += snap["cash_minor"] + snap["securities_market_value_minor"]
@@ -215,6 +249,7 @@ def overview(c, as_of, cutoff=None):
         "debt_ratio_pct": reports.ratio(debt, assets, 100) if gross_ready else None,
         "securities_minor": securities if gross_ready else None,
         "broker_debt_minor": broker_debt if gross_ready else None,
+        "broker_cash_minor": broker_cash if gross_ready else None,
         "accounts": holdings,
     }
 
@@ -233,6 +268,7 @@ def bridge(c, month, cutoff=None, *, as_of=None):
          WHERE account='_clearing' AND j.day BETWEEN ? AND ?""",
         (start, end),
     ).fetchone()[0]
+    initial_equity = -reports.opening_amount(c, "_equity", start, end)
     change = invest = residual = revaluation = None
     if (
         opening["net_asset_minor"] is not None
@@ -251,10 +287,12 @@ def bridge(c, month, cutoff=None, *, as_of=None):
             - invest
             - r["investment_income_minor"]
             - revaluation
+            - initial_equity
         )
     return {
         "month": month,
         "net_change_minor": change,
+        "opening_equity_minor": initial_equity,
         "broker_transfer_minor": flow,
         "investment_change_ex_flow_minor": invest,
         "surplus_minor": r["surplus_minor"],

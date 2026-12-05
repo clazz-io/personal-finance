@@ -1,6 +1,7 @@
 """Account source settings and human-approved merchant rules in the local ledger."""
 
 import json
+
 from . import db
 
 
@@ -95,4 +96,9 @@ def maintain_rule(c, ident, pattern, category, essential, priority):
         essential=excluded.essential,version=rule.version+1""",
         (ident, priority, pattern.strip(), category.strip(), int(essential)),
     )
-    db.audit(c, "rule_saved", {"id": ident})
+    c.execute("DELETE FROM config WHERE key=?", ("disabled_rule:" + ident,))
+    db.audit(
+        c,
+        "rule_saved",
+        dict(c.execute("SELECT * FROM rule WHERE id=?", (ident,)).fetchone()),
+    )

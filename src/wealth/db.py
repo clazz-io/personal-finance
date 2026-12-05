@@ -154,16 +154,17 @@ def writable(c, d):
 def post(c, d, kind, lines, reference=None):
     writable(c, d)
     need(len(lines) >= 2 and sum(x[1] for x in lines) == 0, "分录须至少两行且借贷平衡")
-    jid = c.execute(
-        "INSERT INTO journal(day,kind,reference,created_at) VALUES(?,?,?,?)",
-        (d, kind, reference, now()),
-    ).lastrowid
     for account, amount, category, essential, member in lines:
         need(type(amount) is int and amount != 0, "分录金额须为非零整数分")
         acc = c.execute(
             "SELECT opening_day FROM account WHERE id=?", (account,)
         ).fetchone()
         need(acc and d >= acc[0], "未知账户或交易早于建账日")
+    jid = c.execute(
+        "INSERT INTO journal(day,kind,reference,created_at) VALUES(?,?,?,?)",
+        (d, kind, reference, now()),
+    ).lastrowid
+    for account, amount, category, essential, member in lines:
         c.execute(
             "INSERT INTO posting(journal_id,account,amount,category,essential,member) VALUES(?,?,?,?,?,?)",
             (jid, account, amount, category, essential, member),
@@ -244,6 +245,7 @@ def setup(c, obj):
         )
     for key, value in [
         ("setup", "1"),
+        ("book_mode", "synthetic" if obj.get("synthetic") is True else "household"),
         ("investment_accounts", packed(obj.get("investment_accounts", []))),
     ]:
         c.execute("INSERT INTO config VALUES(?,?)", (key, value))

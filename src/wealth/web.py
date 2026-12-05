@@ -294,6 +294,13 @@ def serve(path, host, port, *, workbench=False):
     import uvicorn
 
     db.need(host == "127.0.0.1", "仅支持本机回环地址")
+    path = db.private_target(path)
+    db.need(
+        not path.is_symlink()
+        and path.stat().st_uid == os.getuid()
+        and not path.stat().st_mode & 0o077,
+        "账本文件须为当前用户私有",
+    )
     with closing(db.connect(path, True)) as c:
         db.need(c.execute("PRAGMA user_version").fetchone()[0] == 3, "请先迁移数据库")
     private = Path(path).absolute().parent

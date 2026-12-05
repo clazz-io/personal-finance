@@ -48,10 +48,24 @@ def record_statements(c, obj):
             isinstance(review["basis"], str) and review["basis"].strip(),
             "缺家庭负债及付款计划盘点依据",
         )
+        collateral = review.get("broker_cash_reserved", {})
+        need(
+            isinstance(collateral, dict)
+            and all(
+                isinstance(k, str) and type(v) is int and v >= 0
+                for k, v in collateral.items()
+            ),
+            "券商还债专款应为非负整数分",
+        )
         audit(
             c,
             "plan_review",
-            {"as_of": d, "basis": review["basis"], "inventory": plan_inventory(c, d)},
+            {
+                "as_of": d,
+                "basis": review["basis"],
+                "inventory": plan_inventory(c, d),
+                "broker_cash_reserved": collateral,
+            },
         )
     for t in obj.get("confirmations", []):
         need(
@@ -347,10 +361,7 @@ def safety_gaps(c, d, plans):
             gaps.append(key + " 未纳入对账")
         if a["kind"] == "liability" and (owed := -balance(c, key, d)) > 0:
             active = [p for p in plans if p["account"] == key and p["amount"] > 0]
-            if not active or (
-                all(p["treatment"] == "reserve" for p in active)
-                and sum(p["amount"] for p in active) < owed
-            ):
+            if sum(p["amount"] for p in active if p["treatment"] == "reserve") < owed:
                 gaps.append(key + " 欠款缺足额付款计划")
     review = c.execute(
         """SELECT details FROM audit WHERE action='plan_review' AND json_extract(details,'$.as_of')=? ORDER BY id DESC LIMIT 1""",
@@ -358,7 +369,38 @@ def safety_gaps(c, d, plans):
     ).fetchone()
     if not review or json.loads(review[0])["inventory"] != plan_inventory(c, d):
         gaps.append("缺当日家庭负债及付款计划盘点，或盘点后发生变更")
-    return gaps
+    registry = c.execute(
+        "SELECT value FROM config WHERE key='investment_accounts'"
+    ).fetchone()
+    collateral = json.loads(review[0]).get("broker_cash_reserved", {}) if review else {}
+    book = c.execute("SELECT value FROM config WHERE key='book_mode'").fetchone()
+    for alias in json.loads(registry[0]) if registry else []:
+        row = c.execute(
+            "SELECT body FROM snapshot WHERE account=? AND day=? ORDER BY revision DESC LIMIT 1",
+            (alias, d),
+        ).fetchone()
+        snap = json.loads(row[0]) if row else {}
+        if (
+            snap.get("quality") != "complete"
+            or snap.get("mode") != "components"
+            or snap.get("currency") != "CNY"
+            or snap.get("source") == "investment-system.synthetic"
+            and not (book and book[0] == "synthetic")
+        ):
+            gaps.append(alias + " 缺当日可信融资及现金拆分")
+        elif snap["debt_minor"] > min(collateral.get(alias, 0), snap["cash_minor"]):
+            gaps.append(alias + " 融资负债缺券商可用现金专款证明")
+    required = {a["id"] for a in scope} | set(check["accounts"])
+    verified = sum(
+        1
+        for k in required
+        if k in check["accounts"] and not check["accounts"][k]["issues"]
+    )
+    return gaps, {
+        "expected_accounts": len(required),
+        "reconciled_accounts": verified,
+        "coverage_pct": ratio(verified, len(required), 100) if required else None,
+    }
 
 
 def reserve(c, as_of, monthly=None, extra=0, retained=0):
@@ -392,13 +434,23 @@ def reserve(c, as_of, monthly=None, extra=0, retained=0):
                 (cursor.strftime("%Y-%m"),),
             ).fetchone()
             if v:
-                amount = json.loads(v[0])["essential_minor"]
-                if amount is not None:
+                frozen = json.loads(v[0])
+                left, right = bounds(cursor.strftime("%Y-%m"))
+                covered = frozen["accounts"].values()
+                full_month = bool(frozen["accounts"]) and all(
+                    a.get("statements")
+                    and not a["issues"]
+                    and a["statements"][0]["start"] == left
+                    and a["statements"][-1]["end"] == right
+                    for a in covered
+                )
+                amount = frozen["essential_minor"]
+                if full_month and amount is not None:
                     nums.append(amount)
             cursor = cursor.replace(day=1) - timedelta(days=1)
         if len(nums) == 3:
             monthly = int((Decimal(sum(nums)) / 3).quantize(1, rounding=ROUND_HALF_UP))
-    gaps = safety_gaps(c, as_of, obs)
+    gaps, coverage = safety_gaps(c, as_of, obs)
     available = cash - reserved
     burn = None if monthly is None else monthly + recurring + extra - retained
     return {
@@ -412,6 +464,7 @@ def reserve(c, as_of, monthly=None, extra=0, retained=0):
         "burn_minor": burn,
         "immediate_gap_minor": max(-available, 0),
         "coverage_issues": gaps,
+        "statement_coverage": coverage,
         "months": ratio(max(available, 0), burn)
         if burn is not None and not gaps
         else None,

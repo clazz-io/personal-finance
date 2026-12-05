@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "personal-finance-local"
-version = "0.3.0"
+version = "0.4.0"
 description = "本地家庭账本与只读财富驾驶舱"
 requires-python = ">=3.11"
-dependencies = ["openpyxl>=3.1.5,<4", "defusedxml>=0.7.1,<1"]
+dependencies = ["cryptography>=43,<100", "openpyxl>=3.1.5,<4", "defusedxml>=0.7.1,<1"]
 
 [project.optional-dependencies]
 web = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "itsdangerous>=2.2,<3"]

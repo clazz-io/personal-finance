@@ -92,6 +92,7 @@ def build_parser():
         "shock?",
         "exposure?",
     )
+    cmd("investment trust", "file", "public-key", "account")
     cmd("investment ingest", "file")
     cmd("report wealth", "as-of", "cutoff?")
     cmd("report bridge", "month", "cutoff?")
@@ -144,7 +145,7 @@ def run_db(c, a):
         bindings = settings.profile(c, profile).get(
             "bindings", {}
         ) | exports.funding_map(a.funding)
-        bill = exports.read_path(a.file, month=a.month, bindings=bindings)
+        bill = exports.read_path(a.file, month=a.month, bindings=bindings, ledger=c)
         return {
             **imports.apply(c, profile, bill.checksum, bill.rows),
             "format": bill.source,
@@ -267,8 +268,15 @@ def run_db(c, a):
         return wealth.scenario(
             c, a.as_of, a.monthly, a.extra, a.retained, a.shock, a.exposure
         )
-    elif action == "investment ingest":
-        return wealth.ingest(c, load(a.file))
+    elif action in ("investment trust", "investment ingest"):
+        from . import trust
+
+        obj = load(a.file)
+        if action == "investment trust":
+            return trust.enroll(c, obj, getattr(a, "public_key"), a.account)
+        if "contract" in obj:
+            return trust.ingest(c, obj)
+        return wealth.ingest(c, obj)
     elif action == "report wealth":
         return wealth.overview(c, a.as_of, a.cutoff)
     elif action == "report bridge":
