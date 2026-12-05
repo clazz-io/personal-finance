@@ -90,6 +90,19 @@ class SetupDebit(unittest.TestCase):
             {"review": 1},
         )
 
+    def test_distinct_full_accounts_that_share_last_four_are_rejected(self):
+        raw = (
+            "交易日期,收入,支出,交易类型,交易备注,余额,本方账号,卡号末四位\n"
+            "20260701,,10,消费,合成一,80,SYNTHETIC-A-1234,1234\n"
+            "20260801,,10,消费,合成二,70,SYNTHETIC-B-1234,1234\n"
+        ).encode()
+        with self.assertRaisesRegex(ValueError, "多个本方账户") as e:
+            exports.read(raw, month="2026-08")
+        self.assertNotIn("SYNTHETIC", str(e.exception))
+        one = exports.read(raw.replace(b"SYNTHETIC-B", b"SYNTHETIC-A"), month="2026-08")
+        self.assertEqual(len(one.rows), 1)
+        self.assertNotIn("SYNTHETIC-A", str(one.rows))
+
     def test_blank_web_bootstrap_and_persisted_binding(self):
         origin = "http://127.0.0.1"
         with TestClient(

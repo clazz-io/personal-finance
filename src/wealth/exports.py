@@ -574,7 +574,7 @@ def read(raw, *, month=None, bindings=None, ledger=None):
         db.need(len(named) == len(set(named)), "账单表头有重复字段")
         records = []
         outside = 0
-        cards = set()
+        identities = {"卡号": set(), "本方账号": set(), "末四位": set()}
         for n, cells in rows:
             if not any(text(v) for v in cells):
                 continue
@@ -610,16 +610,26 @@ def read(raw, *, month=None, bindings=None, ledger=None):
                 raise ValueError(f"{NAMES[src]}第 {n} 行：{e}") from None
             if row["currency"] in {"人民币", "RMB", "人民币元", "156"}:
                 row["currency"] = "CNY"
+            if src in ("card", "debit"):
+                for field in ("卡号", "本方账号"):
+                    identifier = token(r, field)
+                    if identifier:
+                        canonical = norm(identifier).replace("-", "")
+                        identities[field].add(db.digest(canonical.encode()))
+                        if field == "卡号":
+                            identities["末四位"].add(canonical[-4:])
+                tail = val(r, "卡号末四位", "卡号后四位")
+                if tail:
+                    identities["末四位"].add(norm(tail)[-4:])
+                db.need(
+                    all(len(ids) <= 1 for ids in identities.values()),
+                    "一个明细含多张卡或多个本方账户，请分开导入",
+                )
             if month and row["booked_on"][:7] != month:
                 outside += 1
                 continue
-            if src in ("card", "debit"):
-                last = val(r, "卡号末四位", "卡号后四位", "卡号", "本方账号")
-                if last:
-                    cards.add(norm(last)[-4:])
             row["_line"] = n
             records.append(row)
-        db.need(len(cards) <= 1, "一个明细含多张卡，请按卡分开导入")
         db.need(records, "所选月份无可导入的明细")
         # Slice and bindings are part of the import interpretation, not a new economic ID.
         scope = [
