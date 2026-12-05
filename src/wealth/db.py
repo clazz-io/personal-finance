@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 from contextlib import closing, contextmanager
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -17,11 +17,14 @@ def need(test, message):
 
 
 def now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def day(value):
-    need(isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value), "日期格式须为 YYYY-MM-DD")
+    need(
+        isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value),
+        "日期格式须为 YYYY-MM-DD",
+    )
     return date.fromisoformat(value).isoformat()
 
 
@@ -34,7 +37,7 @@ def bounds(month):
 def minor(value):
     try:
         x = Decimal(str(value))
-        need(x.is_finite() and abs(x) <= Decimal("10000000000000"), "金额超出范围")
+        need(x.is_finite() and abs(x) <= Decimal(10000000000000), "金额超出范围")
         y = x * 100
         need(y == y.to_integral_value(), "金额超过分精度")
         return int(y)
@@ -51,12 +54,20 @@ def digest(data):
 
 
 def audit(c, action, details):
-    c.execute("INSERT INTO audit(action,details,at) VALUES(?,?,?)", (action, packed(details), now()))
+    c.execute(
+        "INSERT INTO audit(action,details,at) VALUES(?,?,?)",
+        (action, packed(details), now()),
+    )
 
 
 def connect(path, readonly=False):
     mode = "ro" if readonly else "rw"
-    c = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=" + mode, uri=True, isolation_level=None, timeout=3)
+    c = sqlite3.connect(
+        Path(path).resolve().as_uri() + "?mode=" + mode,
+        uri=True,
+        isolation_level=None,
+        timeout=3,
+    )
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     return c
@@ -82,10 +93,21 @@ def init(path, currency="CNY", timezone_name="Asia/Shanghai"):
     try:
         c = connect(path)
         try:
-            c.executescript("BEGIN IMMEDIATE;\n" + Path(__file__).with_name("schema.sql").read_text() + "\n" + Path(__file__).with_name("migration2.sql").read_text())
-            c.executemany("INSERT INTO config VALUES(?,?)", [("currency", currency), ("timezone", timezone_name)])
+            c.executescript(
+                "BEGIN IMMEDIATE;\n"
+                + Path(__file__).with_name("schema.sql").read_text()
+                + "\n"
+                + Path(__file__).with_name("migration2.sql").read_text()
+            )
+            c.executemany(
+                "INSERT INTO config VALUES(?,?)",
+                [("currency", currency), ("timezone", timezone_name)],
+            )
             for k in ("income", "expense", "equity", "clearing", "transit"):
-                c.execute("INSERT INTO account(id,kind,opening_day) VALUES(?,?,'0001-01-01')", ("_"+k,k))
+                c.execute(
+                    "INSERT INTO account(id,kind,opening_day) VALUES(?,?,'0001-01-01')",
+                    ("_" + k, k),
+                )
             c.commit()
         finally:
             c.close()
@@ -96,74 +118,128 @@ def init(path, currency="CNY", timezone_name="Asia/Shanghai"):
 
 def writable(c, d):
     day(d)
-    need(not c.execute("SELECT 1 FROM closed WHERE month>=? AND active=1", (d[:7],)).fetchone(), "期间已结或影响后续已结期间，需显式重开")
+    need(
+        not c.execute(
+            "SELECT 1 FROM closed WHERE month>=? AND active=1", (d[:7],)
+        ).fetchone(),
+        "期间已结或影响后续已结期间，需显式重开",
+    )
 
 
 def post(c, d, kind, lines, reference=None):
     writable(c, d)
-    need(len(lines)>=2 and sum(x[1] for x in lines)==0, "分录须至少两行且借贷平衡")
-    jid = c.execute("INSERT INTO journal(day,kind,reference,created_at) VALUES(?,?,?,?)",(d,kind,reference,now())).lastrowid
+    need(len(lines) >= 2 and sum(x[1] for x in lines) == 0, "分录须至少两行且借贷平衡")
+    jid = c.execute(
+        "INSERT INTO journal(day,kind,reference,created_at) VALUES(?,?,?,?)",
+        (d, kind, reference, now()),
+    ).lastrowid
     for account, amount, category, essential, member in lines:
-        need(type(amount) is int and amount!=0, "分录金额须为非零整数分")
-        acc=c.execute("SELECT opening_day FROM account WHERE id=?", (account,)).fetchone()
-        need(acc and d>=acc[0], "未知账户或交易早于建账日")
-        c.execute("INSERT INTO posting(journal_id,account,amount,category,essential,member) VALUES(?,?,?,?,?,?)",(jid,account,amount,category,essential,member))
+        need(type(amount) is int and amount != 0, "分录金额须为非零整数分")
+        acc = c.execute(
+            "SELECT opening_day FROM account WHERE id=?", (account,)
+        ).fetchone()
+        need(acc and d >= acc[0], "未知账户或交易早于建账日")
+        c.execute(
+            "INSERT INTO posting(journal_id,account,amount,category,essential,member) VALUES(?,?,?,?,?,?)",
+            (jid, account, amount, category, essential, member),
+        )
     return jid
 
 
 def line(a, n, category=None, essential=None, member="household"):
-    return (a,n,category,essential,member)
+    return (a, n, category, essential, member)
 
 
-def balance(c,a,d):
-    return c.execute("SELECT COALESCE(SUM(p.amount),0) FROM posting p JOIN journal j ON j.id=p.journal_id WHERE p.account=? AND j.day<=?",(a,d)).fetchone()[0]
+def balance(c, a, d):
+    return c.execute(
+        "SELECT COALESCE(SUM(p.amount),0) FROM posting p JOIN journal j ON j.id=p.journal_id WHERE p.account=? AND j.day<=?",
+        (a, d),
+    ).fetchone()[0]
 
 
-def account_add(c,a):
-    d=day(a["opening_day"])
-    writable(c,d)
-    need(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}",a["id"]), "使用账户别名")
-    need(a["kind"] in ("asset","liability"), "账户类型错误")
-    registered = c.execute("SELECT value FROM config WHERE key='investment_accounts'").fetchone()
-    need(not registered or a["id"] not in json.loads(registered[0]), "券商账户已由投资域覆盖")
-    need(not a.get("liquid") or a["kind"]=="asset", "流动储备限资产账户")
-    c.execute("INSERT INTO account VALUES(?,?,?,?,?)",(a["id"],a["kind"],d,bool(a.get("statement_required")),bool(a.get("liquid"))))
-    n=a.get("opening_minor",0)
+def account_add(c, a):
+    d = day(a["opening_day"])
+    writable(c, d)
+    need(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", a["id"]), "使用账户别名")
+    need(a["kind"] in ("asset", "liability"), "账户类型错误")
+    registered = c.execute(
+        "SELECT value FROM config WHERE key='investment_accounts'"
+    ).fetchone()
+    need(
+        not registered or a["id"] not in json.loads(registered[0]),
+        "券商账户已由投资域覆盖",
+    )
+    need(not a.get("liquid") or a["kind"] == "asset", "流动储备限资产账户")
+    c.execute(
+        "INSERT INTO account VALUES(?,?,?,?,?)",
+        (
+            a["id"],
+            a["kind"],
+            d,
+            bool(a.get("statement_required")),
+            bool(a.get("liquid")),
+        ),
+    )
+    n = a.get("opening_minor", 0)
     need(type(n) is int, "期初应为整数分")
     if n:
-        signed=-n if a["kind"]=="liability" else n
-        post(c,d,"opening",[line(a["id"],signed),line("_equity",-signed)])
+        signed = -n if a["kind"] == "liability" else n
+        post(c, d, "opening", [line(a["id"], signed), line("_equity", -signed)])
 
 
-def setup(c,obj):
-    need(not c.execute("SELECT 1 FROM config WHERE key='setup'").fetchone(),"已完成初始设置")
-    brokers=obj.get("investment_accounts",[])
-    need(isinstance(brokers,list) and all(isinstance(k,str) and k for k in brokers) and len(set(brokers))==len(brokers),"投资账户别名重复或无效")
-    need(not set(brokers).intersection(a["id"] for a in obj["accounts"]),"同一经济账户不能由财务和投资重复登记")
+def setup(c, obj):
+    need(
+        not c.execute("SELECT 1 FROM config WHERE key='setup'").fetchone(),
+        "已完成初始设置",
+    )
+    brokers = obj.get("investment_accounts", [])
+    need(
+        isinstance(brokers, list)
+        and all(isinstance(k, str) and k for k in brokers)
+        and len(set(brokers)) == len(brokers),
+        "投资账户别名重复或无效",
+    )
+    need(
+        not set(brokers).intersection(a["id"] for a in obj["accounts"]),
+        "同一经济账户不能由财务和投资重复登记",
+    )
     for a in obj["accounts"]:
-        account_add(c,a)
-    for rule in obj.get("rules",[]):
-        c.execute("INSERT INTO rule VALUES(:id,:priority,:pattern,:category,:essential,:version)",rule)
-    for b in obj.get("budgets",[]):
-        c.execute("INSERT INTO budget VALUES(:month,:category,:amount_minor)",b)
-    for o in obj.get("obligations",[]):
-        c.execute("INSERT INTO obligation VALUES(:id,:account,:amount_minor,:treatment,:due)",o)
-    for key,value in [("setup","1"),("investment_accounts",packed(obj.get("investment_accounts",[])))]:
-        c.execute("INSERT INTO config VALUES(?,?)",(key,value))
-    audit(c,"setup",{"accounts":len(obj["accounts"])})
+        account_add(c, a)
+    for rule in obj.get("rules", []):
+        c.execute(
+            "INSERT INTO rule VALUES(:id,:priority,:pattern,:category,:essential,:version)",
+            rule,
+        )
+    for b in obj.get("budgets", []):
+        c.execute("INSERT INTO budget VALUES(:month,:category,:amount_minor)", b)
+    for o in obj.get("obligations", []):
+        c.execute(
+            "INSERT INTO obligation VALUES(:id,:account,:amount_minor,:treatment,:due)",
+            o,
+        )
+    for key, value in [
+        ("setup", "1"),
+        ("investment_accounts", packed(obj.get("investment_accounts", []))),
+    ]:
+        c.execute("INSERT INTO config VALUES(?,?)", (key, value))
+    audit(c, "setup", {"accounts": len(obj["accounts"])})
 
 
-def backup(path,target):
-    target=Path(target)
-    target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    source=connect(path,True)
+def backup(path, target):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    source = connect(path, True)
     try:
-        os.close(os.open(target,os.O_EXCL|os.O_CREAT|os.O_WRONLY,0o600))
+        os.close(os.open(target, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600))
         try:
-            dest=sqlite3.connect(target)
+            dest = sqlite3.connect(target)
             try:
                 source.backup(dest)
-                need(dest.execute("PRAGMA integrity_check").fetchone()[0]=="ok" and not dest.execute("PRAGMA foreign_key_check").fetchall(),"备份校验失败")
+                need(
+                    dest.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                    and not dest.execute("PRAGMA foreign_key_check").fetchall(),
+                    "备份校验失败",
+                )
             finally:
                 dest.close()
         except BaseException:
@@ -174,19 +250,21 @@ def backup(path,target):
 
 
 def migrate(path, target):
-    with closing(connect(path,True)) as src:
-        version=src.execute("PRAGMA user_version").fetchone()[0]
-    if version==2:
-        return {"version":2,"changed":False}
-    need(version==1,"未知财务数据库版本")
-    backup(path,target)
-    c=connect(path)
+    with closing(connect(path, True)) as src:
+        version = src.execute("PRAGMA user_version").fetchone()[0]
+    if version == 2:
+        return {"version": 2, "changed": False}
+    need(version == 1, "未知财务数据库版本")
+    backup(path, target)
+    c = connect(path)
     try:
         with tx(c):
-            need(c.execute("PRAGMA user_version").fetchone()[0]==1,"库版本已变更")
-            for stmt in Path(__file__).with_name("migration2.sql").read_text().split(";"):
+            need(c.execute("PRAGMA user_version").fetchone()[0] == 1, "库版本已变更")
+            for stmt in (
+                Path(__file__).with_name("migration2.sql").read_text().split(";")
+            ):
                 if stmt.strip():
                     c.execute(stmt)
-        return {"version":2,"changed":True}
+        return {"version": 2, "changed": True}
     finally:
         c.close()

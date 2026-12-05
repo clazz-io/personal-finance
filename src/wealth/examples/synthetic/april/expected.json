@@ -1,0 +1,7 @@
+{
+  "month":{"income_minor":800000,"expense_minor":345000,"surplus_minor":455000,"cash_change_minor":245000,"savings_pct":"56.88","status":"closed","issues":[]},
+  "wealth":{"assets_minor":1655000,"liabilities_minor":60000,"net_asset_minor":1595000,"coverage":"complete","local_net_minor":1225000,"issues":[]},
+  "bridge":{"net_change_minor":465000,"broker_transfer_minor":200000,"investment_change_ex_flow_minor":10000,"unexplained_minor":0},
+  "safety":{"available_minor":1225000,"months":"3.55"},
+  "stress":{"months":"3.06","shock":{"loss_minor":60000,"household_net_after_minor":1535000,"broker_net_after_minor":310000,"financing_to_securities_pct":"16.67"}}
+}
