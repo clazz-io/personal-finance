@@ -93,11 +93,13 @@ def build_parser():
     cmd("report wealth", "as-of", "cutoff?")
     cmd("report bridge", "month", "cutoff?")
     cmd("migrate", "backup-to")
-    cmd("web", "host=127.0.0.1", "port=8790")
+    cmd("web", "host=127.0.0.1", "port=8790").add_argument(
+        "--workbench", action="store_true"
+    )
     cmd("export month", "month", "to")
     cmd("backup", "to")
     cmd("restore", "to-new")
-    cmd("demo", "out")
+    cmd("demo", "out").add_argument("--quarter", action="store_true")
     return root
 
 
@@ -151,50 +153,7 @@ def run_db(c, a):
             c, a.id, a.decision, a.reason, load(a.changes) if a.changes else {}
         )
     elif action == "review reclassify":
-        p = c.execute(
-            "SELECT p.*, j.day FROM posting p JOIN journal j ON j.id=p.journal_id WHERE p.id=? AND p.account='_expense'",
-            (a.id,),
-        ).fetchone()
-        db.need(
-            p and a.reason.strip() and a.category and a.essential in ("0", "1"),
-            "缺原费用行、分类或依据",
-        )
-        db.need(
-            not c.execute(
-                "SELECT 1 FROM journal WHERE kind='reclassify' AND reference=?",
-                (str(a.id),),
-            ).fetchone(),
-            "该行已重分类；继续调整请指定新费用行",
-        )
-        jid = db.post(
-            c,
-            p["day"],
-            "reclassify",
-            [
-                db.line(
-                    "_expense", -p["amount"], p["category"], p["essential"], p["member"]
-                ),
-                db.line(
-                    "_expense", p["amount"], a.category, int(a.essential), p["member"]
-                ),
-            ],
-            str(a.id),
-        )
-        purchase = c.execute(
-            "SELECT ref FROM relation WHERE journal_id=? AND kind IN ('purchase','purchase_class')",
-            (p["journal_id"],),
-        ).fetchone()
-        if purchase:
-            c.execute(
-                "INSERT INTO relation VALUES('purchase_class',?,?,0,'classification')",
-                (purchase[0], jid),
-            )
-        db.audit(
-            c,
-            "reclassify",
-            {"source_posting": a.id, "journal": jid, "reason": a.reason},
-        )
-        return {"journal": jid}
+        return imports.reclassify(c, a.id, a.category, a.essential, a.reason)
     elif action == "review accept-category":
         r = reports.month_report(c, a.month, draft=True)
         db.writable(c, db.bounds(a.month)[0])
@@ -210,25 +169,7 @@ def run_db(c, a):
         category, essential, rule = imports.classify(c, load(a.file))
         return {"category": category, "essential": essential, "rule": rule}
     elif action == "budget set":
-        db.writable(c, db.bounds(a.month)[0])
-        old = c.execute(
-            "SELECT amount FROM budget WHERE month=? AND category=?",
-            (a.month, a.category),
-        ).fetchone()
-        c.execute(
-            "INSERT OR REPLACE INTO budget VALUES(?,?,?)",
-            (a.month, a.category, a.minor),
-        )
-        db.audit(
-            c,
-            "budget",
-            {
-                "month": a.month,
-                "category": a.category,
-                "old": old[0] if old else None,
-                "new": a.minor,
-            },
-        )
+        reports.set_budget(c, a.month, a.category, a.minor)
     elif action == "valuation add":
         v = load(a.file)
         db.writable(c, v["day"])
@@ -253,13 +194,7 @@ def run_db(c, a):
             v,
         )
     elif action == "obligation add":
-        o = load(a.file)
-        db.day(o["due"])
-        db.need(type(o["amount_minor"]) is int, "义务金额须为整数分")
-        c.execute(
-            "INSERT INTO obligation VALUES(:id,:account,:amount_minor,:treatment,:due)",
-            o,
-        )
+        reports.add_obligation(c, load(a.file))
     elif action == "reconcile":
         db.need(bool(a.statements) != bool(a.month), "请选择一份对账单或一个月份")
         return (
@@ -355,11 +290,22 @@ def demo(target):
 
 def execute(a):
     if a.action == "demo":
-        return demo(a.out)
+        result = demo(a.out)
+        if a.quarter:
+            from .insights import period
+            from .quarter import extend
+
+            with closing(db.connect(Path(a.out) / "wealth.sqlite3")) as c:
+                extend(c)
+                result["quarter"] = period(c, "2026-06-30")
+            (Path(a.out) / "report.json").write_text(
+                json.dumps(result, ensure_ascii=False, indent=2)
+            )
+        return result
     if a.action == "web":
         from .web import serve
 
-        serve(a.db, a.host, a.port)
+        serve(a.db, a.host, a.port, workbench=a.workbench)
         return {"stopped": True}
     if a.action == "migrate":
         return db.migrate(a.db, a.backup_to)

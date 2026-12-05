@@ -63,8 +63,11 @@ def record_statements(c, obj):
     return {m: reconcile(c, m) for m in sorted(months)}
 
 
-def reconcile(c, month):
+def reconcile(c, month, as_of=None):
     start, end = bounds(month)
+    if as_of is not None:
+        need(start <= day(as_of) <= end, "截止日与月份不符")
+        end = as_of
     issues = []
     accounts = {}
     for a in c.execute(
@@ -127,9 +130,13 @@ def reconcile(c, month):
     return {"accounts": accounts, "pending": pending, "issues": issues}
 
 
-def month_report(c, month, version=None, draft=False):
+def month_report(c, month, version=None, draft=False, as_of=None):
     start, end = bounds(month)
-    if not draft:
+    partial = as_of is not None and day(as_of) != end
+    if partial:
+        need(start <= as_of < end and version is None, "期中报表日期或版本不适用")
+        end = as_of
+    if not draft and not partial:
         match = "version=?" if version is not None else "active=1"
         params = (month, version) if version is not None else (month,)
         rec = c.execute(
@@ -139,7 +146,7 @@ def month_report(c, month, version=None, draft=False):
             return json.loads(rec[0])
         if version is not None:
             raise KeyError("月报版本不存在")
-    rec = reconcile(c, month)
+    rec = reconcile(c, month, end)
     categories = {}
     expense = income = investment_income = essential = 0
     unknown_total = 0
@@ -190,7 +197,7 @@ def month_report(c, month, version=None, draft=False):
     return {
         "month": month,
         "currency": "CNY",
-        "status": "draft",
+        "status": "to_date" if partial else "draft",
         "version": None,
         "coverage": "partial" if rec["issues"] else "reconciled",
         "income_minor": income,
@@ -272,6 +279,20 @@ def reopen(c, month, reason):
     return {"reopened": months}
 
 
+def obligations(c, as_of):
+    day(as_of)
+    return [
+        dict(r)
+        for r in c.execute(
+            """SELECT o.*,t.effective_on FROM obligation o
+        LEFT JOIN obligation_dates t ON t.id=o.id WHERE (t.effective_on IS NULL OR t.effective_on<=?)
+        AND (t.paid_on IS NULL OR t.paid_on>?) AND (o.due>=? OR (t.effective_on IS NOT NULL AND o.treatment='reserve'))
+        ORDER BY o.due,o.id""",
+            (as_of, as_of, as_of),
+        )
+    ]
+
+
 def reserve(c, as_of, monthly=None, extra=0, retained=0):
     day(as_of)
     need(
@@ -283,7 +304,7 @@ def reserve(c, as_of, monthly=None, extra=0, retained=0):
         balance(c, r[0], as_of)
         for r in c.execute("SELECT id FROM account WHERE liquid=1 AND kind='asset'")
     )
-    obs = c.execute("SELECT * FROM obligation WHERE due>=?", (as_of,)).fetchall()
+    obs = obligations(c, as_of)
     reserved = sum(x["amount"] for x in obs if x["treatment"] == "reserve")
     recurring = sum(x["amount"] for x in obs if x["treatment"] == "monthly")
     origin = "assumption" if monthly is not None else "three_closed_months"
@@ -323,3 +344,74 @@ def reserve(c, as_of, monthly=None, extra=0, retained=0):
         if burn <= 0
         else None,
     }
+
+
+def payment_matches(c, m):
+    start, end = bounds(m)
+    return [
+        dict(r)
+        for r in c.execute(
+            """SELECT o.id,o.account,o.amount,o.due,j.day,j.id AS journal FROM obligation o
+      JOIN obligation_dates t ON t.id=o.id JOIN posting p ON p.account=o.account AND p.amount=o.amount
+      JOIN journal j ON j.id=p.journal_id JOIN account a ON a.id=o.account
+      WHERE t.paid_on IS NULL AND o.treatment='reserve' AND a.kind='liability' AND j.kind IN ('card_payment','repay')
+      AND j.day BETWEEN ? AND ? AND j.day>=t.effective_on
+      AND NOT EXISTS(SELECT 1 FROM audit WHERE action='settle_payment' AND json_extract(details,'$.journal')=j.id)
+      ORDER BY o.due,j.id""",
+            (start, end),
+        )
+    ]
+
+
+def settle_payment(c, m, ident, jid):
+    match = next(
+        (x for x in payment_matches(c, m) if x["id"] == ident and x["journal"] == jid),
+        None,
+    )
+    need(match, "计划与付款凭证不符，或已核销")
+    writable(c, match["day"])
+    c.execute("UPDATE obligation_dates SET paid_on=? WHERE id=?", (match["day"], ident))
+    audit(c, "settle_payment", match)
+
+
+def set_budget(c, month, category, amount):
+    writable(c, bounds(month)[0])
+    need(category.strip() and type(amount) is int and amount >= 0, "预算类别或金额无效")
+    previous = c.execute(
+        "SELECT amount FROM budget WHERE month=? AND category=?", (month, category)
+    ).fetchone()
+    c.execute("INSERT OR REPLACE INTO budget VALUES(?,?,?)", (month, category, amount))
+    audit(
+        c,
+        "budget",
+        {
+            "month": month,
+            "category": category,
+            "old": previous[0] if previous else None,
+            "new": amount,
+        },
+    )
+
+
+def add_obligation(c, obj):
+    due = day(obj["due"])
+    effective = obj.get("effective_on")
+    need(
+        obj["id"].strip()
+        and type(obj["amount_minor"]) is int
+        and obj["amount_minor"] >= 0,
+        "付款计划编号或金额无效",
+    )
+    if effective:
+        need(day(effective) <= due, "生效日在到期日之后")
+        writable(c, effective)
+    c.execute(
+        "INSERT INTO obligation VALUES(:id,:account,:amount_minor,:treatment,:due)", obj
+    )
+    if effective:
+        c.execute(
+            "INSERT INTO obligation_dates VALUES(?,?,NULL)", (obj["id"], effective)
+        )
+    audit(
+        c, "obligation_added", {"id": obj["id"], "effective_on": effective, "due": due}
+    )

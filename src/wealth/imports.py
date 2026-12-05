@@ -13,7 +13,11 @@ MAPPING = "generic-cny-account-delta/v1"
 def parse(path):
     path = Path(path)
     need(path.stat().st_size <= 8_000_000, "账单过大")
-    raw = path.read_bytes()
+    return parse_bytes(path.read_bytes())
+
+
+def parse_bytes(raw):
+    need(len(raw) <= 8_000_000, "账单过大")
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
     fields = reader.fieldnames or []
     need(
@@ -419,3 +423,46 @@ def resolve(c, ident, decision, reason, changes):
         {"row": ident, "decision": decision, "reason": reason, "changes": changes},
     )
     return {"id": ident, "status": status, "journal": jid}
+
+
+def reclassify(c, ident, category, essential, reason):
+    p = c.execute(
+        "SELECT p.*, j.day FROM posting p JOIN journal j ON j.id=p.journal_id WHERE p.id=? AND p.account='_expense'",
+        (ident,),
+    ).fetchone()
+    need(
+        p and reason.strip() and category and essential in ("0", "1"),
+        "缺原费用行、分类或依据",
+    )
+    need(
+        not c.execute(
+            "SELECT 1 FROM journal WHERE kind='reclassify' AND reference=?",
+            (str(ident),),
+        ).fetchone(),
+        "该行已重分类；继续调整请指定新费用行",
+    )
+    jid = post(
+        c,
+        p["day"],
+        "reclassify",
+        [
+            line("_expense", -p["amount"], p["category"], p["essential"], p["member"]),
+            line("_expense", p["amount"], category, int(essential), p["member"]),
+        ],
+        str(ident),
+    )
+    purchase = c.execute(
+        "SELECT ref FROM relation WHERE journal_id=? AND kind IN ('purchase','purchase_class')",
+        (p["journal_id"],),
+    ).fetchone()
+    if purchase:
+        c.execute(
+            "INSERT INTO relation VALUES('purchase_class',?,?,0,'classification')",
+            (purchase[0], jid),
+        )
+    audit(
+        c,
+        "reclassify",
+        {"source_posting": ident, "journal": jid, "reason": reason},
+    )
+    return {"journal": jid}

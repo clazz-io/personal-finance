@@ -1,0 +1,5 @@
+external_id,booked_on,amount,currency,description,kind,ref,peer,category,essential
+2026-07-B1,2026-07-02,8000.00,CNY,合成工资,income,,,,
+2026-07-B2,2026-07-05,-950.00,CNY,合成还卡,card_payment,2026-07P,card,,
+2026-07-B3,2026-07-25,-2500.00,CNY,合成房租,expense,2026-07R,,住房,1
+2026-07-B6,2026-07-12,-180.00,CNY,合成门诊收款,,,,,

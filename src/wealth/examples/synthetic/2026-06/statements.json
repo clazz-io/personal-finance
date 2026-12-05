@@ -1,0 +1,35 @@
+{
+  "synthetic": true,
+  "statements": [
+    {
+      "account": "bank",
+      "start": "2026-06-01",
+      "end": "2026-06-30",
+      "opening_minor": 1610000,
+      "closing_minor": 1875000
+    },
+    {
+      "account": "card",
+      "start": "2026-06-01",
+      "end": "2026-06-30",
+      "opening_minor": 55000,
+      "closing_minor": 95000
+    },
+    {
+      "account": "wallet",
+      "start": "2026-06-01",
+      "end": "2026-06-30",
+      "opening_minor": 20000,
+      "closing_minor": 25000
+    }
+  ],
+  "confirmations": [
+    {
+      "kind": "broker_received",
+      "reference": "2026-06S",
+      "day": "2026-06-20",
+      "amount_minor": 150000,
+      "basis": "合成资金回执 2026-06S"
+    }
+  ]
+}

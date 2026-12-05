@@ -1,0 +1,6 @@
+external_id,booked_on,amount,currency,description,kind,ref,peer,category,essential
+2026-06-B1,2026-06-02,8000.00,CNY,合成工资,income,,,,
+2026-06-B2,2026-06-05,-550.00,CNY,合成还卡,card_payment,2026-06P,card,,
+2026-06-B3,2026-06-25,-2500.00,CNY,合成房租,expense,2026-06R,,住房,1
+2026-06-B4,2026-06-20,-1500.00,CNY,合成券商入金,broker_transfer,2026-06S,,,
+2026-06-B5,2026-06-06,-800.00,CNY,合成充值,transfer,2026-06T,wallet,,

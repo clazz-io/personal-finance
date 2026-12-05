@@ -178,5 +178,5 @@ class FullDemo(unittest.TestCase):
         with closing(db.connect(backup, True)) as c:
             self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 1)
         with closing(db.connect(dest, True)) as c:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(reports.month_report(c, "2026-04"), self.result["month"])

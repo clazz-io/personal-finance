@@ -1,0 +1,4 @@
+external_id,booked_on,amount,currency,description,kind,ref,peer,category,essential
+2026-06-C1,2026-06-05,550.00,CNY,合成还款入账,card_payment,2026-06P,bank,,
+2026-06-C2,2026-06-10,-550.00,CNY,合成交通月票,expense,2026-06C,,交通,1
+2026-06-C3,2026-06-12,-400.00,CNY,合成门诊,expense,2026-06M,,医疗,1

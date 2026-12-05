@@ -1,0 +1,599 @@
+"""Local opt-in write surface. All mutations use the same domain commands as the CLI."""
+
+import base64
+import csv
+import hmac
+import json
+import secrets
+import sqlite3
+from contextlib import closing
+from urllib.parse import parse_qs
+
+from fastapi import Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+from . import db, imports, reports, views
+from .quarter import FIXTURES
+from .views import frame, issues, label, link, safe, section, table, yuan
+
+FILE_LIMIT = 700_000
+
+
+def field(name, title, value="", kind="text", required=False):
+    return f'<label>{safe(title)}<input name="{name}" type="{kind}" value="{safe(value)}" {"required" if required else ""}></label>'
+
+
+def hidden(k, v):
+    return f'<input type="hidden" name="{k}" value="{safe(v)}">'
+
+
+def options(name, items, chosen=None):
+    return (
+        '<select name="'
+        + name
+        + '">'
+        + "".join(
+            f'<option value="{safe(k)}" {"selected" if k == chosen else ""}>{safe(v)}</option>'
+            for k, v in items
+        )
+        + "</select>"
+    )
+
+
+def form(action, m, csrf, fields, button):
+    return (
+        f'<form class="fields" method="post" action="/actions/{action}">'
+        + hidden("csrf", csrf)
+        + hidden("month", m)
+        + fields
+        + f"<button>{safe(button)}</button></form>"
+    )
+
+
+def workspace(c, m, csrf, sample=None):
+    start, end = db.bounds(m)
+    accounts = [
+        x[0]
+        for x in c.execute(
+            "SELECT id FROM account WHERE statement_required=1 AND opening_day<=? ORDER BY id",
+            (end,),
+        )
+    ]
+    db.need(accounts, "请先建立需要对账的账户")
+    locked = c.execute(
+        "SELECT version FROM closed WHERE month=? AND active=1", (m,)
+    ).fetchone()
+    body = f'<form class="controls"><label>办理月份<input name="month" type="month" required value="{m}"></label><button>切换月份</button></form>'
+    if locked:
+        return body + section(
+            "本月已结",
+            f"<p>冻结版本 v{locked[0]}。</p>"
+            + link("查看本月报告", "/months/" + m)
+            + "　"
+            + link("办理下月", "/workbench", month=views.insights.next_month(m)),
+        )
+    practice = (
+        m == "2026-07"
+        and c.execute("SELECT 1 FROM config WHERE key='synthetic_quarter'").fetchone()
+    )
+    samples = {"bank", "wallet", "card", "statements"}
+    db.need(sample is None or practice and sample in samples, "练习样本不可用")
+    raw = (
+        (FIXTURES / "2026-07" / (sample + ".csv")).read_text()
+        if sample in {"bank", "card", "wallet"}
+        else ""
+    )
+    fields = (
+        "<label>来源账户"
+        + options("profile", [(a, label(a)) for a in accounts], sample)
+        + "</label>"
+    )
+    fields += (
+        '<label>选择本机 CSV<input type="file" id="csv-file" accept=".csv,text/csv"></label>'
+        + hidden("upload", "")
+        + '<label style="width:100%">账单 CSV<textarea name="csv" rows="5" placeholder="粘贴通用 CSV 或选择文件">'
+        + safe(raw)
+        + '</textarea></label><script defer src="/local/import.js"></script>'
+    )
+    if practice:
+        body += section(
+            "7 月合成练习",
+            "按银行、信用卡分别预览并确认，钱包本月无流水。银行账单有一笔 180 元门诊扣款待分类。<p>"
+            + link("载入银行样例", "/workbench", month=m, sample="bank")
+            + "　"
+            + link("载入信用卡样例", "/workbench", month=m, sample="card")
+            + "　"
+            + link("载入独立对账单", "/workbench", month=m, sample="statements")
+            + "</p>",
+        )
+    body += section("导入账单", form("preview", m, csrf, fields, "预览账单"))
+    reviews = c.execute(
+        "SELECT * FROM evidence WHERE status='review' AND (day IS NULL OR day<=?) ORDER BY id",
+        (end,),
+    ).fetchall()
+    queue = ""
+    for r in reviews:
+        rec = json.loads(r["payload"])
+        content = (
+            hidden("id", r["id"])
+            + "<label>决定"
+            + options(
+                "decision",
+                [
+                    ("post", "确认入账"),
+                    ("duplicate", "关联已有凭证"),
+                    ("reject", "驳回"),
+                ],
+            )
+            + "</label>"
+        )
+        content += (
+            "<label>经济类型"
+            + options(
+                "kind",
+                [
+                    (k, views.KINDS.get(k, k))
+                    for k in (
+                        "expense",
+                        "income",
+                        "refund",
+                        "transfer",
+                        "card_payment",
+                        "advance",
+                        "reimbursement",
+                        "broker_transfer",
+                        "loan",
+                        "repay",
+                        "investment_income",
+                    )
+                ],
+                rec.get("kind"),
+            )
+            + "</label>"
+        )
+        content += (
+            field("category", "分类", rec.get("category", ""))
+            + "<label>必要性"
+            + options("essential", [("1", "必要"), ("0", "可选"), ("", "待定")])
+            + "</label>"
+        )
+        content += (
+            field("reason", "处理依据", required=True)
+            + "<details><summary>关联凭证、拆分与补充字段</summary>"
+            + field("ref", "原单或配对号", rec.get("ref", ""))
+            + field("peer", "对侧账户", rec.get("peer", ""))
+            + field("target", "已有凭证编号")
+            + field("booked_on", "修正入账日", r["day"] or "", "date")
+            + field("splits", "分类拆分 JSON")
+            + field("interest", "还款利息（元）")
+            + "</details>"
+        )
+        queue += (
+            f"<h3>#{r['id']} {safe(rec.get('description', ''))} · {safe(rec.get('amount', ''))} {safe(rec.get('currency', ''))}</h3><p>{safe(label(r['profile']))} · 来源行 {r['line']} · {safe(r['reason'])}</p>"
+            + form("resolve", m, csrf, content, "保存复核决定")
+        )
+    body += section("待审凭证", queue or "<p>当前无待审凭证。</p>")
+    unclassified = c.execute(
+        """SELECT p.id,p.amount,j.day FROM posting p JOIN journal j ON j.id=p.journal_id WHERE p.category='待分类支出' AND p.account='_expense'
+        AND j.day BETWEEN ? AND ? AND j.kind<>'reclassify' AND NOT EXISTS(SELECT 1 FROM journal r WHERE r.kind='reclassify' AND r.reference=CAST(p.id AS TEXT))""",
+        (start, end),
+    ).fetchall()
+    if unclassified:
+        controls = ""
+        for row in unclassified:
+            controls += form(
+                "classify",
+                m,
+                csrf,
+                hidden("id", row["id"])
+                + f"<p>{row['day']} · {yuan(row['amount'])}</p>"
+                + field("category", "费用类别", required=True)
+                + "<label>必要性"
+                + options("essential", [("1", "必要"), ("0", "可选")])
+                + "</label>"
+                + field("reason", "分类依据", required=True),
+                "确认分类",
+            )
+        body += section("已入账待分类费用", controls)
+    matches = reports.payment_matches(c, m)
+    if matches:
+        controls = ""
+        for x in matches:
+            controls += form(
+                "settle",
+                m,
+                csrf,
+                hidden("plan", x["id"])
+                + hidden("journal", x["journal"])
+                + f"<p>{safe(x['id'])} · {x['day']} · {yuan(x['amount'])}　"
+                + link("核对付款凭证", "/transactions", as_of=end, journal=x["journal"])
+                + "</p>",
+                "确认已付",
+            )
+        body += section("匹配到期付款", controls)
+    stored = {
+        x["account"]: x
+        for x in c.execute(
+            "SELECT * FROM statement WHERE start=? AND end=?", (start, end)
+        )
+    }
+    example = {}
+    if sample == "statements":
+        example = {
+            v["account"]: v
+            for v in json.loads((FIXTURES / "2026-07" / "statements.json").read_text())[
+                "statements"
+            ]
+        }
+    fields = ""
+    for a in accounts:
+        x = example.get(a) or stored.get(a)
+        opening = (
+            (x.get("opening_minor") if a in example else x["opening"]) if x else None
+        )
+        ending = (
+            (x.get("closing_minor") if a in example else x["closing"]) if x else None
+        )
+        shown = lambda n: "" if n is None else f"{n / 100:.2f}"
+        fields += (
+            "<fieldset><legend>"
+            + safe(label(a))
+            + "</legend>"
+            + field("opening_" + a, "账单期初（元）", shown(opening), required=True)
+            + field("closing_" + a, "账单期末（元）", shown(ending), required=True)
+            + "</fieldset>"
+        )
+    check = reports.reconcile(c, m)
+    body += section(
+        "逐户对账",
+        "<p>填写来源账单的期初和期末金额。信用卡按正欠款填写。</p>"
+        + form("statements", m, csrf, fields, "核对并保存账单")
+        + issues(check["issues"])
+        + table(
+            ["账户", "期初差额", "期末差额"],
+            [
+                (
+                    label(k),
+                    yuan(v["statements"][-1]["opening_diff_minor"]),
+                    yuan(v["statements"][-1]["closing_diff_minor"]),
+                )
+                for k, v in check["accounts"].items()
+                if v["statements"]
+            ],
+        ),
+    )
+    body += section(
+        "确认月结",
+        form(
+            "close",
+            m,
+            csrf,
+            "<p>结清后保留该版本；仍有差异时会列出原因。</p>",
+            "结清本月",
+        ),
+    )
+    extra = form(
+        "budget",
+        m,
+        csrf,
+        field("category", "预算类别", required=True)
+        + field("amount", "本月额度（元）", required=True),
+        "保存预算",
+    )
+    extra += form(
+        "plan",
+        m,
+        csrf,
+        field("item", "付款项目", required=True)
+        + "<label>账户"
+        + options("account", [(a, label(a)) for a in accounts])
+        + "</label>"
+        + field("amount", "应付金额（元）", required=True)
+        + field("effective", "生效日", start, "date", True)
+        + field("due", "到期或月付结束日", "", "date", True)
+        + "<label>储备处理"
+        + options("treatment", views.TREAT.items())
+        + "</label>",
+        "登记付款计划",
+    )
+    extra += form(
+        "proof",
+        m,
+        csrf,
+        "<label>确认类型"
+        + options(
+            "kind",
+            [("in_transit", "内部转账在途"), ("broker_received", "银证划拨到账")],
+        )
+        + "</label>"
+        + field("ref", "原配对号或划拨号", required=True)
+        + field("date", "凭证日期", "", "date", True)
+        + field("amount", "金额（元）", required=True)
+        + field("basis", "凭证依据", required=True),
+        "登记划拨依据",
+    )
+    body += (
+        "<details><summary>预算、付款计划与划拨依据</summary>" + extra + "</details>"
+    )
+    return body
+
+
+async def submitted(req):
+    db.need(
+        req.headers.get("content-type", "").split(";")[0]
+        == "application/x-www-form-urlencoded",
+        "表单类型无效",
+    )
+    raw = bytearray()
+    async for chunk in req.stream():
+        db.need(len(raw) + len(chunk) <= 4_000_000, "输入过大")
+        raw.extend(chunk)
+    parsed = parse_qs(raw.decode(), keep_blank_values=True, max_num_fields=300)
+    db.need(all(len(v) == 1 for v in parsed.values()), "表单字段重复")
+    return {k: v[0] for k, v in parsed.items()}
+
+
+def simulation(c, profile, checksum, rows):
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as tmp:
+        c.backup(tmp)
+        tmp.row_factory = sqlite3.Row
+        tmp.execute("PRAGMA foreign_keys=ON")
+        with db.tx(tmp):
+            result = imports.apply(tmp, profile, checksum, rows)
+            detail = [
+                dict(r)
+                for r in tmp.execute(
+                    "SELECT line,status,reason FROM evidence WHERE batch=? ORDER BY line",
+                    (result["batch"],),
+                )
+            ]
+    return result, detail
+
+
+def register(app, path, enabled):
+    signing_key = secrets.token_bytes(32)
+
+    @app.get("/local/import.js")
+    def file_loader():
+        script = """const file=document.getElementById('csv-file');if(file)file.onchange=async()=>{
+        const f=file.files[0];if(!f)return;const area=file.form.elements.csv,raw=file.form.elements.upload,button=file.form.querySelector('button');
+        raw.value='';if(f.size>700000){area.value='';alert('文件超过 700 KB');return}
+        button.disabled=true;try{const bytes=new Uint8Array(await f.arrayBuffer());let binary='';for(const b of bytes)binary+=String.fromCharCode(b);
+        raw.value=btoa(binary);area.value=new TextDecoder().decode(bytes);area.oninput=()=>{raw.value=''};}catch{raw.value='';area.value='';alert('无法读取所选文件')}finally{button.disabled=false}
+        };"""
+        return Response(script, media_type="application/javascript")
+
+    @app.post("/actions/{action}")
+    async def actions(req: Request, action: str):
+        if not req.session.get("ok"):
+            return JSONResponse({"error": "请先登录"}, 401)
+        if not enabled:
+            return JSONResponse({"error": "当前以只读模式运行"}, 403)
+        if req.headers.get("origin") != str(req.base_url).rstrip("/"):
+            return JSONResponse({"error": "来源无效"}, 403)
+        m = None
+        try:
+            f = await submitted(req)
+            csrf = req.session.get("write_csrf", "")
+            if not csrf or not hmac.compare_digest(
+                csrf.encode(), f.get("csrf", "").encode()
+            ):
+                return JSONResponse({"error": "表单已失效"}, 403)
+            m = f["month"]
+            start, end = db.bounds(m)
+            back = link("返回账务工作台", "/workbench", month=m)
+            with closing(db.connect(path, readonly=action == "preview")) as c:
+                if action in ("preview", "commit"):
+                    profile = f["profile"]
+                    raw = (
+                        base64.b64decode(f["upload"], validate=True)
+                        if f.get("upload")
+                        else f.get("csv", "").encode()
+                    )
+                    db.need(0 < len(raw) <= FILE_LIMIT, "请选择有效的 CSV，最大 700 KB")
+                    checksum, rows = imports.parse_bytes(raw)
+                    db.need(
+                        rows
+                        and all(
+                            not r["booked_on"] or r["booked_on"][:7] == m for r in rows
+                        ),
+                        "文件为空或月份与当前工作台不符",
+                    )
+
+                    def seal(plan):
+                        return hmac.digest(
+                            signing_key,
+                            db.packed([csrf, m, profile, checksum, plan]).encode(),
+                            "sha256",
+                        ).hex()
+
+                    if action == "preview":
+                        result, detail = simulation(c, profile, checksum, rows)
+                        plan = [[r["status"], r["reason"]] for r in detail]
+                        fields = (
+                            hidden("profile", profile)
+                            + hidden("upload", base64.b64encode(raw).decode())
+                            + hidden("proof", seal(plan))
+                        )
+                        statuses = {
+                            "posted": "可入账",
+                            "review": "待复核",
+                            "duplicate": "重复凭证",
+                            "rejected": "已驳回",
+                        }
+                        preview = table(
+                            ["行", "日期", "说明", "金额（元）", "状态 / 原因"],
+                            [
+                                (
+                                    v["line"],
+                                    r["booked_on"],
+                                    r["description"],
+                                    r["amount"],
+                                    statuses.get(v["status"], v["status"])
+                                    + (" · " + v["reason"] if v["reason"] else ""),
+                                )
+                                for v, r in zip(detail, rows, strict=True)
+                            ],
+                        )
+                        return HTMLResponse(
+                            frame(
+                                "账单预览",
+                                section("提交前核对", preview)
+                                + form("commit", m, csrf, fields, "确认导入")
+                                + back,
+                                d=end,
+                                workbench=True,
+                            )
+                        )
+                    with db.tx(c):
+                        result = imports.apply(c, profile, checksum, rows)
+                        plan = [
+                            list(r)
+                            for r in c.execute(
+                                "SELECT status,reason FROM evidence WHERE batch=? ORDER BY line",
+                                (result["batch"],),
+                            )
+                        ]
+                        db.need(
+                            hmac.compare_digest(f.get("proof", ""), seal(plan)),
+                            "预览已变化，请重新预览",
+                        )
+                else:
+                    with db.tx(c):
+                        if action == "resolve":
+                            row = c.execute(
+                                "SELECT day FROM evidence WHERE id=? AND status='review'",
+                                (int(f["id"]),),
+                            ).fetchone()
+                            db.need(
+                                row and (not row["day"] or row["day"] <= end),
+                                "待审项不属于本次复核",
+                            )
+                            changes = {
+                                k: f[k]
+                                for k in (
+                                    "kind",
+                                    "ref",
+                                    "peer",
+                                    "category",
+                                    "essential",
+                                    "booked_on",
+                                )
+                                if f.get(k)
+                            }
+                            if f.get("splits"):
+                                changes["splits"] = json.loads(f["splits"])
+                            if f.get("interest"):
+                                changes["interest_minor"] = db.minor(f["interest"])
+                            if f["decision"] == "duplicate":
+                                changes = {"target": int(f["target"])}
+                            imports.resolve(
+                                c, int(f["id"]), f["decision"], f["reason"], changes
+                            )
+                        elif action == "budget":
+                            reports.set_budget(
+                                c, m, f["category"].strip(), db.minor(f["amount"])
+                            )
+                        elif action == "plan":
+                            db.need(
+                                start <= db.day(f["effective"]) <= end,
+                                "生效日必须位于办理月份",
+                            )
+                            reports.add_obligation(
+                                c,
+                                {
+                                    "id": f["item"].strip(),
+                                    "account": f["account"],
+                                    "amount_minor": db.minor(f["amount"]),
+                                    "effective_on": f["effective"],
+                                    "due": f["due"],
+                                    "treatment": f["treatment"],
+                                },
+                            )
+                        elif action == "proof":
+                            proof_day = db.day(f["date"])
+                            db.need(start <= proof_day <= end, "凭证日期不在办理月份")
+                            amount = db.minor(f["amount"])
+                            kind = f["kind"]
+                            if kind == "broker_received":
+                                match = c.execute(
+                                    """SELECT 1 FROM journal j JOIN posting p ON p.journal_id=j.id WHERE j.kind='broker_transfer' AND j.reference=? AND j.day<=? AND p.account='_clearing' AND abs(p.amount)=?""",
+                                    (f["ref"], proof_day, amount),
+                                ).fetchone()
+                            else:
+                                match = c.execute(
+                                    """SELECT 1 FROM relation r JOIN journal j ON j.id=r.journal_id WHERE r.kind='transfer' AND r.ref=? AND j.day<=? GROUP BY r.ref HAVING sum(r.amount)=?""",
+                                    (f["ref"], proof_day, -amount),
+                                ).fetchone()
+                            db.need(match, "缺少匹配的划拨或在途凭证")
+                            reports.record_statements(
+                                c,
+                                {
+                                    "statements": [],
+                                    "confirmations": [
+                                        {
+                                            "kind": kind,
+                                            "reference": f["ref"],
+                                            "day": proof_day,
+                                            "amount_minor": amount,
+                                            "basis": f["basis"],
+                                        }
+                                    ],
+                                },
+                            )
+                        elif action == "settle":
+                            reports.settle_payment(c, m, f["plan"], int(f["journal"]))
+                        elif action == "classify":
+                            row = c.execute(
+                                "SELECT j.day FROM posting p JOIN journal j ON j.id=p.journal_id WHERE p.id=?",
+                                (int(f["id"]),),
+                            ).fetchone()
+                            db.need(row and start <= row[0] <= end, "类别调整月份不符")
+                            imports.reclassify(
+                                c,
+                                int(f["id"]),
+                                f["category"],
+                                f["essential"],
+                                f["reason"],
+                            )
+                        elif action == "statements":
+                            accounts = [
+                                r[0]
+                                for r in c.execute(
+                                    "SELECT id FROM account WHERE statement_required=1 AND opening_day<=?",
+                                    (end,),
+                                )
+                            ]
+                            obj = {
+                                "statements": [
+                                    {
+                                        "account": a,
+                                        "start": start,
+                                        "end": end,
+                                        "opening_minor": db.minor(f["opening_" + a]),
+                                        "closing_minor": db.minor(f["closing_" + a]),
+                                    }
+                                    for a in accounts
+                                ]
+                            }
+                            reports.record_statements(c, obj)
+                        elif action == "close":
+                            reports.close(c, m)
+                            return RedirectResponse("/months/" + m, 303)
+                        else:
+                            return JSONResponse({"error": "不存在"}, 404)
+            return RedirectResponse("/workbench?month=" + m, 303)
+        except (ValueError, KeyError, TypeError, sqlite3.Error, csv.Error) as exc:
+            msg = (
+                str(exc)
+                if isinstance(exc, ValueError)
+                else "输入不完整、记录冲突或存储暂不可用"
+            )
+            return HTMLResponse(
+                frame(
+                    "请复核本次操作",
+                    issues([msg]) + link("返回工作台", "/workbench", month=m),
+                    links=False,
+                ),
+                422,
+            )

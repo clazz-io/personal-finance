@@ -98,6 +98,8 @@ def init(path, currency="CNY", timezone_name="Asia/Shanghai"):
                 + Path(__file__).with_name("schema.sql").read_text()
                 + "\n"
                 + Path(__file__).with_name("migration2.sql").read_text()
+                + "\n"
+                + Path(__file__).with_name("migration3.sql").read_text()
             )
             c.executemany(
                 "INSERT INTO config VALUES(?,?)",
@@ -252,19 +254,17 @@ def backup(path, target):
 def migrate(path, target):
     with closing(connect(path, True)) as src:
         version = src.execute("PRAGMA user_version").fetchone()[0]
-    if version == 2:
-        return {"version": 2, "changed": False}
-    need(version == 1, "未知财务数据库版本")
+    if version == 3:
+        return {"version": 3, "changed": False}
+    need(version in (1, 2), "未知财务数据库版本")
     backup(path, target)
-    c = connect(path)
-    try:
-        with tx(c):
-            need(c.execute("PRAGMA user_version").fetchone()[0] == 1, "库版本已变更")
-            for stmt in (
-                Path(__file__).with_name("migration2.sql").read_text().split(";")
-            ):
+    with closing(connect(path)) as c, tx(c):
+        need(c.execute("PRAGMA user_version").fetchone()[0] == version, "库版本已变更")
+        for next_version in range(version + 1, 4):
+            script = (
+                Path(__file__).with_name(f"migration{next_version}.sql").read_text()
+            )
+            for stmt in script.split(";"):
                 if stmt.strip():
                     c.execute(stmt)
-        return {"version": 2, "changed": True}
-    finally:
-        c.close()
+    return {"version": 3, "changed": True}

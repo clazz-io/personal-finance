@@ -1,0 +1,3 @@
+external_id,booked_on,amount,currency,description,kind,ref,peer,category,essential
+2026-06-W1,2026-06-06,800.00,CNY,合成充值,transfer,2026-06T,bank,,
+2026-06-W2,2026-06-08,-750.00,CNY,合成食品采购,expense,2026-06F,,食品,1

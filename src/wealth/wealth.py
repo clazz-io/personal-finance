@@ -175,7 +175,7 @@ def overview(c, as_of, cutoff=None):
             broker_debt += snap["debt_minor"]
             assets += snap["cash_minor"] + snap["securities_market_value_minor"]
             debt += snap["debt_minor"]
-    check = reports.reconcile(c, as_of[:7])
+    check = reports.reconcile(c, as_of[:7], as_of)
     # Opening-day statements are represented by the verified opening entries.
     month_end = db.bounds(as_of[:7])[1]
     starts = [
@@ -219,12 +219,15 @@ def overview(c, as_of, cutoff=None):
     }
 
 
-def bridge(c, month, cutoff=None):
+def bridge(c, month, cutoff=None, *, as_of=None):
     start, end = db.bounds(month)
     prev = (date.fromisoformat(start) - timedelta(days=1)).isoformat()
+    if as_of is not None:
+        db.need(start <= db.day(as_of) <= end, "截止日与月份不符")
+        end = as_of
     opening = overview(c, prev, cutoff)
     closing = overview(c, end, cutoff)
-    r = reports.month_report(c, month)
+    r = reports.month_report(c, month, as_of=end)
     flow = c.execute(
         """SELECT COALESCE(SUM(p.amount),0) FROM posting p JOIN journal j ON j.id=p.journal_id
          WHERE account='_clearing' AND j.day BETWEEN ? AND ?""",
