@@ -8,6 +8,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
@@ -22,6 +23,7 @@ NAMES = {
     "wechat": "微信支付",
     "alipay": "支付宝",
     "card": "人民币信用卡",
+    "debit": "储蓄账户流水",
 }
 LIMIT = 8_000_000
 LIMIT_ROWS = 50_000
@@ -152,6 +154,16 @@ def parsed_day(value, month, anchor=None):
 
 def detect(headers):
     h = set(headers)
+    if {"交易日期", "收入", "支出", "交易备注", "余额", "交易类型"} <= h or {
+        "交易日期",
+        "记账日期",
+        "摘要",
+        "记账金额(收入)",
+        "记账金额(支出)",
+        "记账币种",
+        "余额",
+    } <= h:
+        return "debit"
     if imports.REQUIRED <= h:
         return "generic"
     if (
@@ -429,8 +441,97 @@ def card(r, m):
     }
 
 
-def read(raw, *, month=None, bindings=None):
+def deposit(r, m):
+    trade = parsed_day(val(r, "交易日期"), m)
+    day = parsed_day(val(r, "记账日期") or trade, m)
+    out = clean_money(val(r, "记账金额(支出)", "支出") or "0")
+    inc = clean_money(val(r, "记账金额(收入)", "收入") or "0")
+    db.need(min(out, inc) >= 0 and bool(out) != bool(inc), "收支两列须恰有一项非零")
+    desc = " · ".join(
+        filter(
+            None,
+            [
+                val(r, "交易类型", "摘要"),
+                val(r, "交易备注", "交易场所"),
+                val(r, "对方户名"),
+            ],
+        )
+    )
+    gw = (
+        "wechat"
+        if "微信" in desc or "财付通" in desc
+        else "alipay"
+        if "支付宝" in desc
+        else ""
+    )
+    kind = ""
+    if (
+        out
+        and (gw or "消费" in desc)
+        and not any(t in desc for t in ("转账", "还款", "提现", "充值", "理财", "划拨"))
+    ):
+        kind = "expense"
+    elif inc and ("工资" in desc or "薪资" in desc):
+        kind = "income"
+    elif inc and "退款" in desc:
+        kind = "refund"
+    eid = token(r, "银行流水号", "交易流水号")
+    original = token(r, "原交易流水号")
+    return {
+        "source": "debit",
+        "role": "debit",
+        "trade_day": trade,
+        "booked_on": day,
+        "description": desc,
+        "merchant": val(r, "对方户名") or desc,
+        "amount": money(inc - out),
+        "currency": val(r, "记账币种", "币种", "交易币种") or "CNY",
+        "kind": kind,
+        "ref": (
+            "debit:" + original
+            if kind == "refund" and original
+            else "debit:" + eid
+            if kind == "expense" and eid
+            else ""
+        ),
+        "external_id": "debit:" + eid if eid else "",
+        "gateway": gw,
+        "network_id": token(r, "支付交易号", "平台交易号"),
+        "merchant_id": token(r, "商户单号", "商家订单号"),
+        "balance_minor": clean_money(val(r, "余额")),
+    }
+
+
+def sample_digest(raw):
+    # Browser textarea submission uses CRLF; a file picker preserves bytes.
+    return db.digest(raw if raw.startswith(b"PK") else raw.replace(b"\r\n", b"\n"))
+
+
+@lru_cache(maxsize=1)
+def bundled_statements():
+    root = Path(__file__).with_name("examples") / "synthetic"
+    return {
+        sample_digest(p.read_bytes())
+        for p in root.glob("*/*")
+        if p.suffix in {".csv", ".xlsx"}
+    }
+
+
+def read(raw, *, month=None, bindings=None, ledger=None):
     db.need(0 < len(raw) <= LIMIT, "账单为空或超过 8 MB")
+    if ledger is not None:
+        mode = ledger.execute(
+            "SELECT value FROM config WHERE key='book_mode'"
+        ).fetchone()
+        demo = bool(
+            mode
+            and mode[0] == "synthetic"
+            or ledger.execute(
+                "SELECT 1 FROM config WHERE key='synthetic_quarter'"
+            ).fetchone()
+        )
+        known = sample_digest(raw) in bundled_statements()
+        db.need(demo == known, "演示库只导入随包合成账单，家庭库只导入独立来源账单")
     if month:
         db.bounds(month)
     result = None
@@ -473,11 +574,17 @@ def read(raw, *, month=None, bindings=None):
         db.need(len(named) == len(set(named)), "账单表头有重复字段")
         records = []
         outside = 0
-        cards = set()
+        identities = {"卡号": set(), "本方账号": set(), "末四位": set()}
         for n, cells in rows:
             if not any(text(v) for v in cells):
                 continue
             first = text(cells[0])
+            if (
+                src == "debit"
+                and first.startswith("#")
+                and not any(text(x) for x in cells[1:])
+            ):
+                continue
             if first.startswith(
                 (
                     "-----",
@@ -495,22 +602,34 @@ def read(raw, *, month=None, bindings=None):
                 row = (
                     card(r, month)
                     if src == "card"
+                    else deposit(r, month)
+                    if src == "debit"
                     else platform(r, src, month, bindings or {})
                 )
             except (ValueError, OverflowError) as e:
                 raise ValueError(f"{NAMES[src]}第 {n} 行：{e}") from None
             if row["currency"] in {"人民币", "RMB", "人民币元", "156"}:
                 row["currency"] = "CNY"
+            if src in ("card", "debit"):
+                for field in ("卡号", "本方账号"):
+                    identifier = token(r, field)
+                    if identifier:
+                        canonical = norm(identifier).replace("-", "")
+                        identities[field].add(db.digest(canonical.encode()))
+                        if field == "卡号":
+                            identities["末四位"].add(canonical[-4:])
+                tail = val(r, "卡号末四位", "卡号后四位")
+                if tail:
+                    identities["末四位"].add(norm(tail)[-4:])
+                db.need(
+                    all(len(ids) <= 1 for ids in identities.values()),
+                    "一个明细含多张卡或多个本方账户，请分开导入",
+                )
             if month and row["booked_on"][:7] != month:
                 outside += 1
                 continue
-            if src == "card":
-                last = val(r, "卡号末四位", "卡号后四位", "卡号")
-                if last:
-                    cards.add(norm(last)[-4:])
             row["_line"] = n
             records.append(row)
-        db.need(len(cards) <= 1, "一个明细含多张卡，请按卡分开导入")
         db.need(records, "所选月份无可导入的明细")
         # Slice and bindings are part of the import interpretation, not a new economic ID.
         scope = [

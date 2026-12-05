@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -61,6 +62,14 @@ def audit(c, action, details):
 
 
 def connect(path, readonly=False):
+    if not readonly:
+        path = private_target(path)
+        need(
+            not path.is_symlink()
+            and path.stat().st_uid == os.getuid()
+            and not path.stat().st_mode & 0o077,
+            "财务库须为私有普通文件",
+        )
     mode = "ro" if readonly else "rw"
     c = sqlite3.connect(
         Path(path).resolve().as_uri() + "?mode=" + mode,
@@ -84,11 +93,25 @@ def tx(c):
         raise
 
 
+def private_target(path):
+    path = Path(path).absolute()
+    parent = path.parent.resolve()
+    need(
+        not any((d / ".git").exists() for d in (parent, *parent.parents)),
+        "账本及备份请放在 Git 仓库之外的私有目录",
+    )
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    need(
+        parent.stat().st_uid == os.getuid() and not parent.stat().st_mode & 0o077,
+        "账本及备份目录须为当前用户所有，权限 0700",
+    )
+    return parent / path.name
+
+
 def init(path, currency="CNY", timezone_name="Asia/Shanghai"):
     need(currency == "CNY", "首版仅支持 CNY")
     ZoneInfo(timezone_name)
-    path = Path(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = private_target(path)
     os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     try:
         c = connect(path)
@@ -131,16 +154,17 @@ def writable(c, d):
 def post(c, d, kind, lines, reference=None):
     writable(c, d)
     need(len(lines) >= 2 and sum(x[1] for x in lines) == 0, "分录须至少两行且借贷平衡")
-    jid = c.execute(
-        "INSERT INTO journal(day,kind,reference,created_at) VALUES(?,?,?,?)",
-        (d, kind, reference, now()),
-    ).lastrowid
     for account, amount, category, essential, member in lines:
         need(type(amount) is int and amount != 0, "分录金额须为非零整数分")
         acc = c.execute(
             "SELECT opening_day FROM account WHERE id=?", (account,)
         ).fetchone()
         need(acc and d >= acc[0], "未知账户或交易早于建账日")
+    jid = c.execute(
+        "INSERT INTO journal(day,kind,reference,created_at) VALUES(?,?,?,?)",
+        (d, kind, reference, now()),
+    ).lastrowid
+    for account, amount, category, essential, member in lines:
         c.execute(
             "INSERT INTO posting(journal_id,account,amount,category,essential,member) VALUES(?,?,?,?,?,?)",
             (jid, account, amount, category, essential, member),
@@ -221,6 +245,7 @@ def setup(c, obj):
         )
     for key, value in [
         ("setup", "1"),
+        ("book_mode", "synthetic" if obj.get("synthetic") is True else "household"),
         ("investment_accounts", packed(obj.get("investment_accounts", []))),
     ]:
         c.execute("INSERT INTO config VALUES(?,?)", (key, value))
@@ -228,27 +253,38 @@ def setup(c, obj):
 
 
 def backup(path, target):
-    target = Path(target)
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    source = connect(path, True)
-    try:
-        os.close(os.open(target, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600))
+    target = private_target(target)
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(target)
+    with (
+        closing(connect(path, True)) as source,
+        tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=".wealth-backup-", delete=False
+        ) as tmp,
+    ):
+        name = Path(tmp.name)
         try:
-            dest = sqlite3.connect(target)
-            try:
+            with closing(sqlite3.connect(name)) as dest:
                 source.backup(dest)
                 need(
                     dest.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-                    and not dest.execute("PRAGMA foreign_key_check").fetchall(),
-                    "备份校验失败",
+                    and not dest.execute("PRAGMA foreign_key_check").fetchall()
+                    and dest.execute(
+                        "SELECT value FROM config WHERE key='currency'"
+                    ).fetchone()
+                    == ("CNY",)
+                    and not dest.execute("""SELECT j.id FROM journal j LEFT JOIN posting p ON p.journal_id=j.id
+                       GROUP BY j.id HAVING count(p.id)<2 OR sum(p.amount)<>0 LIMIT 1""").fetchone(),
+                    "备份账本或分录完整性校验失败",
                 )
-            finally:
-                dest.close()
-        except BaseException:
-            target.unlink()
-            raise
-    finally:
-        source.close()
+                for body, checksum in dest.execute("SELECT payload,digest FROM closed"):
+                    need(digest(body.encode()) == checksum, "冻结月报校验失败")
+            os.fsync(tmp.fileno())
+            os.link(
+                name, target
+            )  # Publish only a verified, complete copy; never replace.
+        finally:
+            name.unlink(missing_ok=True)
 
 
 def migrate(path, target):

@@ -31,5 +31,14 @@
       "amount_minor": 150000,
       "basis": "合成资金回执 2026-06S"
     }
+  ],
+  "plan_reviews": [
+    {
+      "as_of": "2026-06-30",
+      "basis": "合成家庭账户清单及完整还款日程核对",
+      "broker_cash_reserved": {
+        "broker-demo": 40000
+      }
+    }
   ]
 }

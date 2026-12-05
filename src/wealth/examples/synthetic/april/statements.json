@@ -1,5 +1,44 @@
-{"synthetic":true,"statements":[
-{"account":"bank","start":"2026-04-01","end":"2026-04-30","opening_minor":1000000,"closing_minor":1180000},
-{"account":"wallet","start":"2026-04-01","end":"2026-04-30","opening_minor":0,"closing_minor":65000},
-{"account":"card","start":"2026-04-01","end":"2026-04-30","opening_minor":30000,"closing_minor":20000}],
-"confirmations":[{"kind":"broker_received","reference":"S1","day":"2026-04-22","amount_minor":200000,"basis":"合成到账回执 DEMO-S1"}]}
+{
+  "synthetic": true,
+  "statements": [
+    {
+      "account": "bank",
+      "start": "2026-04-01",
+      "end": "2026-04-30",
+      "opening_minor": 1000000,
+      "closing_minor": 1180000
+    },
+    {
+      "account": "wallet",
+      "start": "2026-04-01",
+      "end": "2026-04-30",
+      "opening_minor": 0,
+      "closing_minor": 65000
+    },
+    {
+      "account": "card",
+      "start": "2026-04-01",
+      "end": "2026-04-30",
+      "opening_minor": 30000,
+      "closing_minor": 20000
+    }
+  ],
+  "confirmations": [
+    {
+      "kind": "broker_received",
+      "reference": "S1",
+      "day": "2026-04-22",
+      "amount_minor": 200000,
+      "basis": "合成到账回执 DEMO-S1"
+    }
+  ],
+  "plan_reviews": [
+    {
+      "as_of": "2026-04-30",
+      "basis": "合成家庭账户清单及完整还款日程核对",
+      "broker_cash_reserved": {
+        "broker-demo": 40000
+      }
+    }
+  ]
+}

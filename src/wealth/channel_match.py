@@ -11,7 +11,6 @@ AWAITING = "绑卡渠道凭证，等待匹配扣款账户流水"
 def candidates(c, row):
     if (
         row.get("role") != "channel"
-        or any(x in row.get("payment_method", "") for x in ("储蓄卡", "借记卡"))
         or row.get("needs_check")
         or row.get("currency") != "CNY"
         or row.get("kind") not in ("expense", "refund")
@@ -27,11 +26,16 @@ def candidates(c, row):
     for e in c.execute(
         """SELECT e.id,e.profile,e.day,e.payload,e.journal_id FROM evidence e
         JOIN journal j ON j.id=e.journal_id WHERE e.status='posted' AND j.kind=?
-        AND (?='' OR e.profile=?) AND json_extract(e.payload,'$.role')='card'
+        AND (?='' OR e.profile=?) AND json_extract(e.payload,'$.role') IN ('card','debit')
         AND json_extract(e.payload,'$.trade_day') BETWEEN ? AND ? ORDER BY e.id""",
         (row["kind"], row.get("peer", ""), row.get("peer", ""), start, end),
     ):
         bank = json.loads(e["payload"])
+        method = row.get("payment_method", "")
+        if (
+            any(x in method for x in ("储蓄卡", "借记卡")) and bank["role"] != "debit"
+        ) or ("信用卡" in method and bank["role"] != "card"):
+            continue
         if bank["currency"] != "CNY" or minor(bank["amount"]) != minor(row["amount"]):
             continue
         if bank["gateway"] and bank["gateway"] != row["source"]:

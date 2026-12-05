@@ -123,6 +123,25 @@ def create_app(path, login_secret, session_secret=None, *, workbench=False):
         try:
             with closing(db.connect(path, True)) as c:
                 c.execute("BEGIN")
+                if (
+                    workbench
+                    and not api
+                    and name in ("", "setup")
+                    and (
+                        name == "setup"
+                        or not c.execute(
+                            "SELECT 1 FROM config WHERE key='setup'"
+                        ).fetchone()
+                    )
+                ):
+                    m = month or date.today().isoformat()[:7]
+                    return HTMLResponse(
+                        frame(
+                            "账户初始化与来源",
+                            ledger_ui.setup_page(c, m, req.session["write_csrf"]),
+                            workbench=True,
+                        )
+                    )
                 if name.startswith("months/"):
                     report_month = name.split("/", 1)[1]
                     _, report_end = db.bounds(report_month)
@@ -275,6 +294,13 @@ def serve(path, host, port, *, workbench=False):
     import uvicorn
 
     db.need(host == "127.0.0.1", "仅支持本机回环地址")
+    path = db.private_target(path)
+    db.need(
+        not path.is_symlink()
+        and path.stat().st_uid == os.getuid()
+        and not path.stat().st_mode & 0o077,
+        "账本文件须为当前用户私有",
+    )
     with closing(db.connect(path, True)) as c:
         db.need(c.execute("PRAGMA user_version").fetchone()[0] == 3, "请先迁移数据库")
     private = Path(path).absolute().parent

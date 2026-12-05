@@ -51,8 +51,10 @@ class Month(unittest.TestCase):
         )
         self.assertEqual(v["budgets"]["食品"]["usage_pct"], "70.00")
         self.assertEqual(v["budgets"]["食品"]["remaining_minor"], 15000)
-        self.assertEqual(
-            reports.reserve(self.c, "2026-04-30", 345000)["months"], "3.55"
+        self.assertIsNone(reports.reserve(self.c, "2026-04-30", 345000)["months"])
+        self.assertIn(
+            "broker-demo 缺当日可信融资及现金拆分",
+            reports.reserve(self.c, "2026-04-30", 345000)["coverage_issues"],
         )
         self.assertIsNone(reports.reserve(self.c, "2026-04-30")["months"])
         self.assertEqual(
