@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personal-finance-local"
+version = "0.1.0"
+description = "本地家庭账本与只读财富驾驶舱"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+web = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "itsdangerous>=2.2,<3"]
+dev = ["httpx>=0.27,<1"]
+
+[project.scripts]
+wealth = "wealth.cli:main"
+
+[tool.setuptools.package-data]
+wealth = ["schema.sql", "examples/synthetic/april/*.csv", "examples/synthetic/april/*.json"]

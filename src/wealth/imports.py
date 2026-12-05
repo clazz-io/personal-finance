@@ -1,0 +1,203 @@
+import csv
+import io
+import json
+from pathlib import Path
+
+from .db import audit, day, digest, line, minor, need, packed, post, writable
+
+REQUIRED = {"external_id","booked_on","amount","currency","description"}
+OPTIONAL = {"kind","ref","category","essential","peer","member"}
+MAPPING = "generic-cny-account-delta/v1"
+
+
+def parse(path):
+    path=Path(path)
+    need(path.stat().st_size<=8_000_000,"账单过大")
+    raw=path.read_bytes()
+    reader=csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
+    fields=reader.fieldnames or []
+    need(REQUIRED.issubset(fields) and len(set(fields))==len(fields),"账单关键列缺失或重复")
+    rows=[]
+    for r in reader:
+        normalized={k:(r.get(k) or "").strip() for k in REQUIRED|OPTIONAL}
+        if None in r or any(len(v)>1024 for v in normalized.values()):
+            normalized["error"]="列数或字段长度异常"
+        rows.append(normalized)
+    return digest(raw),rows
+
+
+def lookup(c,account):
+    return c.execute("SELECT * FROM account WHERE id=? AND kind IN ('asset','liability')",(account,)).fetchone()
+
+
+def classify(c,r):
+    if r.get("category"):
+        need(r.get("essential","") in ("","0","1"),"必要性须为 0 或 1")
+        return r["category"],int(r["essential"]) if r.get("essential") else None,None
+    rules=c.execute("SELECT * FROM rule WHERE instr(?,pattern)>0 ORDER BY priority DESC,id",(r["description"],)).fetchall()
+    if rules:
+        need(len(rules)==1 or rules[0]["priority"]!=rules[1]["priority"],"同级分类规则冲突")
+        hit=rules[0]
+        return hit["category"],hit["essential"],f"{hit['id']}@{hit['version']}"
+    return "待分类支出",None,None
+
+
+def economic(c,profile,r):
+    d=day(r["booked_on"])
+    need(not r.get("error"),"输入行结构异常")
+    need(r["currency"]=="CNY","异币或缺币种")
+    n=minor(r["amount"])
+    need(n!=0,"零金额行须核查")
+    kind=r.get("kind")
+    ref=r.get("ref") or None
+    peer=r.get("peer")
+    base=line(profile,n)
+    rule=None
+    leg=""
+    family=None
+    if kind in ("income","investment_income"):
+        need(n>0,"收入方向错误")
+        other=[line("_income",-n,"投资收入" if kind=="investment_income" else r.get("category") or "劳动收入")]
+    elif kind=="expense":
+        need(n<0,"费用方向错误")
+        cat,ess,rule=classify(c,r)
+        splits=r.get("splits")
+        if splits:
+            need(all(type(x["amount_minor"]) is int and x["amount_minor"]>0 and x["essential"] in (0,1,None) and x["category"] for x in splits),"拆分项无效")
+            other=[line("_expense",x["amount_minor"],x["category"],x["essential"],x.get("member","household")) for x in splits]
+        else:
+            other=[line("_expense",-n,cat,ess,r.get("member") or "household")]
+        if ref:
+            need(not c.execute("SELECT 1 FROM relation WHERE kind='purchase' AND ref=?",(ref,)).fetchone(),"原单号重复，需核对")
+            family,leg="purchase","purchase"
+    elif kind=="refund":
+        original=c.execute("""SELECT p.category,p.essential,p.member,p.amount,j.day FROM relation r JOIN journal j ON j.id=r.journal_id
+        JOIN posting p ON p.journal_id=j.id WHERE r.kind='purchase' AND r.ref=? AND p.account='_expense'""",(ref,)).fetchall()
+        need(n>0 and original and d>=original[0]["day"],"退款缺少有效原单")
+        consumed=c.execute("SELECT COALESCE(SUM(amount),0) FROM relation WHERE kind='refund' AND ref=?",(ref,)).fetchone()[0]
+        need(consumed+n<=sum(x["amount"] for x in original),"累计退款超过原单")
+        need(len(original)==1,"拆分原单退款需明确分摊")
+        x=original[0]
+        other=[line("_expense",-n,x["category"],x["essential"],x["member"])]
+        family,leg="refund","refund"
+    elif kind in ("transfer","card_payment"):
+        need(ref and peer!=profile and lookup(c,peer),"互转需要配对号与另一账户")
+        related=c.execute("""SELECT r.leg,r.amount,p.account FROM relation r JOIN posting p ON p.journal_id=r.journal_id
+        WHERE r.kind='transfer' AND r.ref=? AND p.account<>'_transit'""",(ref,)).fetchall()
+        leg="in" if n>0 else "out"
+        if related:
+            need(len(related)==1 and related[0]["leg"]!=leg and related[0]["amount"]==-n and related[0]["account"]==peer,"互转配对冲突")
+            source=c.execute("""SELECT e.payload FROM evidence e JOIN relation t ON t.journal_id=e.journal_id
+            WHERE t.kind='transfer' AND t.ref=? AND e.status='posted' LIMIT 1""",(ref,)).fetchone()
+            need(source and json.loads(source[0]).get("peer")==profile,"互转目的账户不符")
+        family="transfer"
+        other=[line("_transit",-n)]
+    elif kind in ("advance","reimbursement","writeoff"):
+        need(ref and lookup(c,peer) and lookup(c,peer)["kind"]=="asset","缺应收账户或关联号")
+        prior=c.execute("""SELECT COALESCE(SUM(r.amount),0) FROM relation r JOIN journal j ON j.id=r.journal_id
+          JOIN posting p ON p.journal_id=j.id AND p.account=? WHERE r.kind='advance' AND r.ref=? AND j.day<=?""",(peer,ref,d)).fetchone()[0]
+        if kind=="writeoff":
+            need(profile==peer and n<0 and prior>=-n,"核销额超过应收")
+            other=[line("_expense",-n,r.get("category") or "自付",None)]
+        else:
+            need(peer!=profile and ((kind=="advance" and n<0) or (kind=="reimbursement" and 0<n<=prior)),"垫付或回款不能匹配")
+            other=[line(peer,-n)]
+        family,leg="advance",kind
+    elif kind in ("broker_transfer","loan","repay"):
+        if kind=="broker_transfer":
+            need(ref,"划拨需有到账回执号或复核")
+            other=[line("_clearing",-n)]
+        else:
+            need(peer!=profile and lookup(c,peer) and lookup(c,peer)["kind"]=="liability","缺贷款账户")
+            need((kind=="loan" and n>0) or (kind=="repay" and n<0),"贷款方向错误")
+            interest=r.get("interest_minor",0)
+            need(type(interest) is int and 0<=interest<abs(n) and (kind=="repay" or not interest),"还款拆分无效")
+            other=[line(peer,-n-interest)]
+            if interest:
+                other.append(line("_expense",interest,"利息",1))
+    else:
+        raise ValueError("经济类型待确认")
+    jid=post(c,d,kind,[base,*other],ref)
+    if family:
+        relation_amount=(-n if kind!="writeoff" else n) if family=="advance" else n
+        c.execute("INSERT INTO relation VALUES(?,?,?,?,?)",(family,ref,jid,relation_amount,leg))
+    if rule:
+        audit(c,"classification",{"journal":jid,"rule":rule})
+    return jid
+
+
+def apply(c,profile,checksum,rows):
+    need(lookup(c,profile),"未知导入账户")
+    old=c.execute("SELECT id FROM batch WHERE profile=? AND digest=? AND mapping=?",(profile,checksum,MAPPING)).fetchone()
+    if old:
+        return summary(c,old[0],True)
+    bid=c.execute("INSERT INTO batch(profile,digest,mapping) VALUES(?,?,?)",(profile,checksum,MAPPING)).lastrowid
+    for index,r in enumerate(rows,2):
+        eid=r.get("external_id") or None
+        payload=packed(r)
+        fp=digest(packed([r.get(k) for k in ("booked_on","amount","currency","description")]).encode())
+        origin=c.execute("SELECT id,payload,journal_id FROM evidence WHERE profile=? AND external_id=? AND status='posted'",(profile,eid)).fetchone()
+        try:
+            d=day(r["booked_on"])
+        except ValueError:
+            d=None
+        if origin and origin["payload"]==payload:
+            status,reason,jid="duplicate","相同来源凭证",origin["journal_id"]
+        else:
+            if d:
+                writable(c,d)
+            status,reason,jid="posted",None,None
+            c.execute("SAVEPOINT econ")
+            try:
+                need(not origin,"同号内容变更")
+                need(eid or not c.execute("SELECT 1 FROM evidence WHERE profile=? AND fingerprint=?",(profile,fp)).fetchone(),"无编号相似交易")
+                jid=economic(c,profile,r)
+            except ValueError as e:
+                c.execute("ROLLBACK TO econ")
+                status,reason="review",str(e)
+            finally:
+                c.execute("RELEASE econ")
+        c.execute("INSERT INTO evidence(batch,line,profile,external_id,fingerprint,payload,day,status,reason,journal_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  (bid,index,profile,eid,fp,payload,d,status,reason,jid))
+    return summary(c,bid,False)
+
+
+def summary(c,bid,reused):
+    result={"batch":bid,"reused":reused,"counts":{},"amount_minor":{},"issues":[]}
+    for r in c.execute("SELECT id,line,payload,status,reason FROM evidence WHERE batch=?",(bid,)):
+        key=r["status"]
+        result["counts"][key]=result["counts"].get(key,0)+1
+        try:
+            n=minor(json.loads(r["payload"])["amount"])
+        except ValueError:
+            n=None
+        total=result["amount_minor"].get(key,0)
+        result["amount_minor"][key]=total+n if n is not None and total is not None else None
+        if key=="review":
+            result["issues"].append({"id":r["id"],"line":r["line"],"reason":r["reason"]})
+    return result
+
+
+def resolve(c,ident,decision,reason,changes):
+    row=c.execute("SELECT * FROM evidence WHERE id=? AND status='review'",(ident,)).fetchone()
+    need(row and reason.strip(),"待审项或复核依据缺失")
+    r=json.loads(row["payload"])
+    if decision=="duplicate":
+        target=c.execute("SELECT * FROM evidence WHERE id=? AND status='posted'",(changes.get("target"),)).fetchone()
+        need(target and target["journal_id"],"须指定已入账凭证")
+        match=json.loads(target["payload"])
+        need(minor(match["amount"])==minor(r["amount"]) and match["currency"]==r["currency"],"重复凭证金额或币种不符")
+        writable(c,row["day"] or target["day"])
+        status,jid="duplicate",target["journal_id"]
+    elif decision=="reject":
+        if row["day"]:
+            writable(c,row["day"])
+        status,jid="rejected",None
+    else:
+        need(decision=="post" and not set(changes)-{"kind","ref","peer","category","essential","splits","interest_minor","booked_on","member"},"不支持该修订")
+        r.update(changes)
+        jid=economic(c,row["profile"],r)
+        status="posted"
+    c.execute("UPDATE evidence SET status=?,reason=?,day=?,journal_id=? WHERE id=?",(status,reason,r.get("booked_on"),jid,ident))
+    audit(c,"review",{"row":ident,"decision":decision,"reason":reason,"changes":changes})
+    return {"id":ident,"status":status,"journal":jid}
