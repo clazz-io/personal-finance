@@ -55,7 +55,13 @@ def verify(envelope, public):
     return s
 
 
+def require_household(c):
+    mode = c.execute("SELECT value FROM config WHERE key='book_mode'").fetchone()
+    db.need(not mode or mode[0] != "synthetic", "演示库不可导入外部签名快照")
+
+
 def enroll(c, envelope, public_file, alias):
+    require_household(c)
     file = Path(public_file)
     db.need(file.stat().st_size <= 8192, "公钥文件过大")
     key = serialization.load_pem_public_key(file.read_bytes())
@@ -106,6 +112,7 @@ def enroll(c, envelope, public_file, alias):
 
 
 def ingest(c, envelope):
+    require_household(c)
     alias = envelope["snapshot"]["account_ref"]
     pin = settings.get(c, "trust:" + alias)
     db.need(

@@ -346,6 +346,17 @@ def plan_inventory(c, d):
     return digest(packed([accounts, debts, plans]).encode())
 
 
+def missing_broker_account(c, as_of, registered):
+    return (
+        not registered
+        and c.execute(
+            "SELECT 1 FROM journal WHERE kind='broker_transfer' AND day<=? LIMIT 1",
+            (as_of,),
+        ).fetchone()
+        is not None
+    )
+
+
 def safety_gaps(c, d, plans):
     check = reconcile(c, d[:7], d)
     gaps = list(check["issues"])
@@ -374,7 +385,10 @@ def safety_gaps(c, d, plans):
     ).fetchone()
     collateral = json.loads(review[0]).get("broker_cash_reserved", {}) if review else {}
     book = c.execute("SELECT value FROM config WHERE key='book_mode'").fetchone()
-    for alias in json.loads(registry[0]) if registry else []:
+    registered = json.loads(registry[0]) if registry else []
+    if missing_broker_account(c, d, registered):
+        gaps.append("已发生银证划拨，缺证券账户登记及融资拆分")
+    for alias in registered:
         row = c.execute(
             "SELECT body FROM snapshot WHERE account=? AND day=? ORDER BY revision DESC LIMIT 1",
             (alias, d),

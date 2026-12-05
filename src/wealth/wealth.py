@@ -165,7 +165,11 @@ def overview(c, as_of, cutoff=None):
     broker_cash = 0
     securities = 0
     broker_debt = 0
-    for account in expected(c):
+    registered = expected(c)
+    if reports.missing_broker_account(c, as_of, registered):
+        issues.append("已发生银证划拨，缺证券账户登记及估值")
+        complete = gross = False
+    for account in registered:
         row = c.execute(
             """SELECT * FROM snapshot WHERE account=? AND day<=? AND known<=? AND received<=?
                         ORDER BY day DESC,revision DESC LIMIT 1""",
