@@ -1,0 +1,13 @@
+{
+  "synthetic":true,
+  "accounts":[
+    {"id":"bank","kind":"asset","liquid":true,"statement_required":true,"opening_day":"2026-03-31","opening_minor":1000000},
+    {"id":"wallet","kind":"asset","liquid":true,"statement_required":true,"opening_day":"2026-03-31","opening_minor":0},
+    {"id":"card","kind":"liability","statement_required":true,"opening_day":"2026-03-31","opening_minor":30000},
+    {"id":"receivable","kind":"asset","opening_day":"2026-03-31","opening_minor":0}
+  ],
+  "investment_accounts":["broker-demo"],
+  "rules":[{"id":"food","priority":100,"pattern":"食品","category":"食品","essential":1,"version":1}],
+  "budgets":[{"month":"2026-04","category":"食品","amount_minor":50000}],
+  "obligations":[{"id":"card-april","account":"card","amount_minor":20000,"treatment":"reserve","due":"2026-05-05"}]
+}

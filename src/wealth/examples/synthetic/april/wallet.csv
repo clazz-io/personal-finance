@@ -1,0 +1,4 @@
+external_id,booked_on,amount,currency,description,kind,ref,peer,category,essential
+W1,2026-04-05,1000.00,CNY,合成充值,transfer,T1,bank,,
+W2,2026-04-06,-400.00,CNY,合成食品购买,expense,F1,,,
+W3,2026-04-08,50.00,CNY,合成食品退款,refund,F1,,,

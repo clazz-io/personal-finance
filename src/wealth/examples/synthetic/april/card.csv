@@ -1,0 +1,3 @@
+external_id,booked_on,amount,currency,description,kind,ref,peer,category,essential
+C1,2026-04-10,-600.00,CNY,合成交通消费,expense,CAR1,,交通,1
+C2,2026-04-12,700.00,CNY,合成还款,card_payment,T2,bank,,

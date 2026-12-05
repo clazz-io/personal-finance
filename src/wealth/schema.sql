@@ -18,3 +18,4 @@ CREATE TABLE valuation(account TEXT NOT NULL REFERENCES account, day TEXT NOT NU
 CREATE TABLE closed(month TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, at TEXT NOT NULL, active INTEGER NOT NULL CHECK(active IN (0,1)), PRIMARY KEY(month,version));
 CREATE UNIQUE INDEX active_month ON closed(month) WHERE active=1;
 PRAGMA user_version=1;
+CREATE TABLE confirmation(kind TEXT NOT NULL, ref TEXT NOT NULL, day TEXT NOT NULL, amount INTEGER NOT NULL, basis TEXT NOT NULL, PRIMARY KEY(kind,ref,day));

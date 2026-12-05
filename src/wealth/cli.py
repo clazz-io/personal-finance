@@ -1,0 +1,185 @@
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from zoneinfo import ZoneInfoNotFoundError
+
+from . import db, imports, reports
+
+FIXTURES=Path(__file__).with_name("examples")/"synthetic"/"april"
+
+
+def load(path):
+    path=Path(path)
+    db.need(path.stat().st_size<=8_000_000,"输入超过大小限制")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def build_parser():
+    root=argparse.ArgumentParser(prog="wealth",description="本地个人财务驾驶舱，金额参数以分为单位")
+    root_sub=root.add_subparsers(required=True)
+    groups={}
+    def cmd(name,*options):
+        names=name.split()
+        sub=root_sub
+        if len(names)==2:
+            if names[0] not in groups:
+                groups[names[0]]=root_sub.add_parser(names[0]).add_subparsers(required=True)
+            sub=groups[names[0]]
+        p=sub.add_parser(names[-1])
+        p.set_defaults(action=name)
+        if name!="demo":
+            p.add_argument("--db",required=True)
+        for opt in options:
+            key=opt.strip("?").split("=")[0]
+            default=opt.split("=",1)[1] if "=" in opt else None
+            numeric=key in {"id","version","minor","monthly","extra","retained","shock","exposure","port"}
+            p.add_argument("--"+key,required=("?" not in opt and default is None),default=default,type=int if numeric else str)
+        p.add_argument("--json",action="store_true")
+        return p
+    cmd("init","currency=CNY","timezone=Asia/Shanghai")
+    cmd("setup","from")
+    cmd("account add","file")
+    cmd("opening set","account","minor")
+    cmd("entry add","account","file")
+    for action in ("commit","preview"):
+        cmd("import "+action,"profile","file")
+    cmd("review list","month?")
+    cmd("review resolve","id","decision","reason","changes?")
+    cmd("review accept-category","month")
+    cmd("rules preview","file")
+    cmd("budget set","month","category","minor")
+    cmd("valuation add","file")
+    cmd("obligation add","file")
+    cmd("reconcile","statements?","month?")
+    cmd("close","month")
+    cmd("reopen","month","reason")
+    cmd("report month","month","version?")
+    cmd("scenario run","as-of","monthly?","extra=0","retained=0")
+    cmd("backup","to")
+    cmd("restore","to-new")
+    cmd("demo","out")
+    return root
+
+
+def run_db(c,a):
+    action=a.action
+    if action=="setup":
+        db.setup(c,load(getattr(a,"from")))
+    elif action=="account add":
+        db.account_add(c,load(a.file))
+    elif action=="opening set":
+        acc=imports.lookup(c,a.account)
+        db.need(acc and not c.execute("SELECT 1 FROM posting WHERE account=?",(a.account,)).fetchone(),"账户已有分录或不存在")
+        n=-a.minor if acc["kind"]=="liability" else a.minor
+        db.post(c,acc["opening_day"],"opening",[db.line(a.account,n),db.line("_equity",-n)])
+    elif action=="entry add":
+        return {"journal":imports.economic(c,a.account,load(a.file))}
+    elif action.startswith("import "):
+        checksum,rows=imports.parse(a.file)
+        return imports.apply(c,a.profile,checksum,rows)
+    elif action=="review list":
+        cond=" AND (day IS NULL OR substr(day,1,7)=?)" if a.month else ""
+        return [dict(r) for r in c.execute("SELECT id,profile,day,reason,line FROM evidence WHERE status='review'"+cond,[a.month] if a.month else [])]
+    elif action=="review resolve":
+        return imports.resolve(c,a.id,a.decision,a.reason,load(a.changes) if a.changes else {})
+    elif action=="review accept-category":
+        r=reports.month_report(c,a.month,draft=True)
+        db.writable(c,db.bounds(a.month)[0])
+        db.audit(c,"accept_category",{"month":a.month,"expense_minor":r["categories_minor"].get("待分类支出",0)})
+    elif action=="rules preview":
+        category,essential,rule=imports.classify(c,load(a.file))
+        return {"category":category,"essential":essential,"rule":rule}
+    elif action=="budget set":
+        db.writable(c,db.bounds(a.month)[0])
+        old=c.execute("SELECT amount FROM budget WHERE month=? AND category=?",(a.month,a.category)).fetchone()
+        c.execute("INSERT OR REPLACE INTO budget VALUES(?,?,?)",(a.month,a.category,a.minor))
+        db.audit(c,"budget",{"month":a.month,"category":a.category,"old":old[0] if old else None,"new":a.minor})
+    elif action=="valuation add":
+        v=load(a.file)
+        db.writable(c,v["day"])
+        db.need(db.day(v["valid_until"])>=v["day"] and type(v["amount_minor"]) is int and v["source"] and imports.lookup(c,v["account"])["kind"]=="asset","估值数据无效")
+        db.need(not c.execute("SELECT liquid OR statement_required FROM account WHERE id=?",(v["account"],)).fetchone()[0],"不能重估现金或账单账户")
+        c.execute("INSERT INTO valuation VALUES(:account,:day,:amount_minor,:source,:valid_until)",v)
+    elif action=="obligation add":
+        o=load(a.file)
+        db.day(o["due"])
+        db.need(type(o["amount_minor"]) is int,"义务金额须为整数分")
+        c.execute("INSERT INTO obligation VALUES(:id,:account,:amount_minor,:treatment,:due)",o)
+    elif action=="reconcile":
+        db.need(bool(a.statements)!=bool(a.month),"请选择一份对账单或一个月份")
+        return reports.record_statements(c,load(a.statements)) if a.statements else reports.reconcile(c,a.month)
+    elif action=="close":
+        return reports.close(c,a.month)
+    elif action=="reopen":
+        return reports.reopen(c,a.month,a.reason)
+    elif action=="report month":
+        return reports.month_report(c,a.month,a.version)
+    elif action=="scenario run":
+        return reports.reserve(c,a.as_of,a.monthly,a.extra,a.retained)
+    else:
+        raise ValueError("未知命令")
+    return {"ok":True}
+
+
+def demo(target):
+    out=Path(target)
+    out.mkdir(mode=0o700,parents=True,exist_ok=False)
+    path=out/"wealth.sqlite3"
+    db.init(path)
+    with closing(db.connect(path)) as c:
+        with db.tx(c):
+            db.setup(c,load(FIXTURES/"setup.json"))
+        for account in ("bank","wallet","card"):
+            with db.tx(c):
+                imports.apply(c,account,*imports.parse(FIXTURES/(account+".csv")))
+        with db.tx(c):
+            reports.record_statements(c,load(FIXTURES/"statements.json"))
+            report=reports.close(c,"2026-04")
+        result={"synthetic":True,"month":report,"safety":reports.reserve(c,"2026-04-30",345000)}
+    (out/"report.json").write_text(json.dumps(result,ensure_ascii=False,indent=2))
+    return result
+
+
+def execute(a):
+    if a.action=="demo":
+        return demo(a.out)
+    if a.action=="init":
+        db.init(a.db,a.currency,a.timezone)
+        return {"ok":True}
+    if a.action in ("backup","restore"):
+        db.backup(a.db,a.to if a.action=="backup" else a.to_new)
+        return {"verified":True}
+    readonly=a.action in ("report month","rules preview","review list","scenario run","import preview") or (a.action=="reconcile" and a.month)
+    with closing(db.connect(a.db,readonly)) as c:
+        if a.action=="import preview":
+            with closing(sqlite3.connect(":memory:",isolation_level=None)) as preview:
+                c.backup(preview)
+                preview.row_factory=sqlite3.Row
+                preview.execute("PRAGMA foreign_keys=ON")
+                with db.tx(preview):
+                    result=run_db(preview,a)
+                return {**result,"preview":True}
+        if readonly:
+            c.execute("BEGIN")
+            return run_db(c,a)
+        with db.tx(c):
+            return run_db(c,a)
+
+
+def main(argv=None):
+    os.umask(0o077)
+    args=list(sys.argv[1:] if argv is None else argv)
+    if args[:2]==["close","reopen"]:
+        args=["reopen",*args[2:]]
+    a=build_parser().parse_args(args)
+    try:
+        result=execute(a)
+        print(json.dumps(result,ensure_ascii=False,indent=None if a.json else 2))
+        return 0
+    except (ValueError,KeyError,TypeError,sqlite3.Error,OSError,ZoneInfoNotFoundError) as e:
+        print(str(e) if isinstance(e,ValueError) else f"操作失败：{type(e).__name__}",file=sys.stderr)
+        return 3 if a.action=="close" else 4 if isinstance(e,(sqlite3.OperationalError,FileExistsError)) else 2

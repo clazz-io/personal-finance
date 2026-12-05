@@ -1,0 +1,8 @@
+external_id,booked_on,amount,currency,description,kind,ref,peer,category,essential
+B1,2026-04-02,8000.00,CNY,合成工资,income,,,劳动收入,
+B2,2026-04-05,-1000.00,CNY,合成充值,transfer,T1,wallet,,
+B3,2026-04-12,-700.00,CNY,合成还款,card_payment,T2,card,,
+B4,2026-04-15,-300.00,CNY,合成垫付,advance,R1,receivable,,
+B5,2026-04-20,300.00,CNY,合成回款,reimbursement,R1,receivable,,
+B6,2026-04-22,-2000.00,CNY,合成券商入金,broker_transfer,S1,,,
+B7,2026-04-25,-2500.00,CNY,合成房租,expense,H1,,住房,1
