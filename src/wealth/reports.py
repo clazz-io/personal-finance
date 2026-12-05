@@ -311,7 +311,12 @@ def reserve(c, as_of, monthly=None, extra=0, retained=0):
     if monthly is None:
         cursor = date.fromisoformat(as_of)
         nums = []
-        if bounds(cursor.strftime("%Y-%m"))[1] != as_of:
+        if (
+            bounds(as_of[:7])[1] != as_of
+            or not c.execute(
+                "SELECT 1 FROM closed WHERE month=? AND active=1", (as_of[:7],)
+            ).fetchone()
+        ):
             cursor = cursor.replace(day=1) - timedelta(days=1)
         for _ in range(3):
             v = c.execute(

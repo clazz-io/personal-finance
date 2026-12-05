@@ -110,6 +110,63 @@ class Quarter(unittest.TestCase):
             "2026-06-C3",
         )
 
+    def test_open_month_budget_plan_and_period_base(self):
+        self.assertEqual(reports.reserve(self.c, "2026-07-31")["monthly_minor"], 371667)
+        client = self.session()
+        csrf = re.search(
+            'name="csrf" value="([^"]+)"', client.get("/workbench?month=2026-07").text
+        )[1]
+
+        def post(action, month, **data):
+            return client.post(
+                "/actions/" + action,
+                data={"month": month, "csrf": csrf, **data},
+                headers={"origin": ORIGIN},
+                follow_redirects=False,
+            )
+
+        self.assertEqual(
+            post("budget", "2026-07", category="食品", amount="600").status_code, 303
+        )
+        self.assertEqual(
+            post("budget", "2026-06", category="食品", amount="1").status_code, 422
+        )
+        self.assertEqual(
+            reports.month_report(self.c, "2026-07")["budgets"]["食品"]["limit_minor"],
+            60000,
+        )
+        self.assertEqual(
+            post(
+                "plan",
+                "2026-07",
+                item="合成学费",
+                account="bank",
+                amount="300",
+                effective="2026-07-02",
+                due="2026-08-03",
+                treatment="reserve",
+            ).status_code,
+            303,
+        )
+        self.assertNotIn(
+            "合成学费", [p["id"] for p in reports.obligations(self.c, "2026-06-30")]
+        )
+        self.assertIn(
+            "合成学费", [p["id"] for p in reports.obligations(self.c, "2026-07-02")]
+        )
+        self.assertEqual(
+            post(
+                "proof",
+                "2026-07",
+                kind="broker_received",
+                ref="unknown",
+                date="2026-07-01",
+                amount="1",
+                basis="模拟",
+            ).status_code,
+            422,
+        )
+
     def test_routes_and_temporal_scope(self):
         c = self.session()
         for path, strings in [

@@ -2,7 +2,7 @@ from decimal import Decimal
 from html import escape
 from urllib.parse import urlencode
 
-from . import insights
+from . import insights, reports
 
 STYLE = """
 :root{color-scheme:light;--ink:#172e28;--muted:#53655c;--line:#d3dbcf;--paper:#f6f7f0;--accent:#216753}
@@ -280,7 +280,7 @@ def payments(rows, d):
 
 
 def payment_basis(c, d, ident):
-    rows = insights.reports.obligations(c, d)
+    rows = reports.obligations(c, d)
     x = next((v for v in rows if v["id"] == ident), None)
     if x is None:
         raise KeyError("该截止日无此待付款")
@@ -337,6 +337,16 @@ def summary(c, v, w, s, workbench):
         ]
     )
     body += issues(w["issues"])
+    pending = c.execute(
+        "SELECT count(*) FROM evidence WHERE status='review' AND (day IS NULL OR day<=?)",
+        (d,),
+    ).fetchone()[0]
+    if pending:
+        body += section(
+            "待核实的金额",
+            f"<p>当前有 {pending} 条来源凭证待复核，月报金额可能变化。</p>"
+            + link("查看待审项", "/workbench" if workbench else "/review", month=d[:7]),
+        )
     upcoming = v["obligations"]
     if upcoming:
         x = upcoming[0]

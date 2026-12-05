@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import db, imports, reports, views
+from . import db, imports, insights, reports, views
 from .quarter import FIXTURES
 from .views import frame, issues, label, link, safe, section, table, yuan
 
@@ -70,7 +70,7 @@ def workspace(c, m, csrf, sample=None):
             f"<p>冻结版本 v{locked[0]}。</p>"
             + link("查看本月报告", "/months/" + m)
             + "　"
-            + link("办理下月", "/workbench", month=views.insights.next_month(m)),
+            + link("办理下月", "/workbench", month=insights.next_month(m)),
         )
     practice = (
         m == "2026-07"
