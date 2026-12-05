@@ -3,7 +3,7 @@ import io
 import json
 from pathlib import Path
 
-from . import channel_match
+from . import channel_match, settings
 from .db import audit, balance, day, digest, line, minor, need, packed, post, writable
 
 REQUIRED = {"external_id", "booked_on", "amount", "currency", "description"}
@@ -43,7 +43,7 @@ def lookup(c, account):
 
 
 def classify(c, r):
-    if r.get("category"):
+    if r.get("category") and (not r.get("source") or r.get("manual_category")):
         need(r.get("essential", "") in ("", "0", "1"), "必要性须为 0 或 1")
         return r["category"], int(r["essential"]) if r.get("essential") else None, None
     rules = c.execute(
@@ -57,7 +57,7 @@ def classify(c, r):
         )
         hit = rules[0]
         return hit["category"], hit["essential"], f"{hit['id']}@{hit['version']}"
-    return "待分类支出", None, None
+    return r.get("category") or "待分类支出", None, None
 
 
 def economic(c, profile, r):
@@ -282,6 +282,9 @@ def apply(c, profile, checksum, rows):
     need(lookup(c, profile), "未知导入账户")
     source = rows[0].get("source") if rows else None
     mapping = MAPPING
+    registered = settings.profile(c, profile)
+    if registered:
+        need((source or "generic") == registered["source"], "文件来源与该账户配置不符")
     if source:
         need(
             lookup(c, profile)["kind"]
@@ -297,6 +300,11 @@ def apply(c, profile, checksum, rows):
             "同份来源账单已导入另一账户，请核对归属",
         )
         for row in rows:
+            if row.get("peer") and any(
+                k in row.get("payment_method", "") for k in ("借记卡", "储蓄卡")
+            ):
+                acc = lookup(c, row["peer"])
+                need(acc and acc["kind"] == "asset", "储蓄卡付款方式应绑定资产账户")
             if row.get("peer") and "信用卡" in row.get("payment_method", ""):
                 acc = lookup(c, row["peer"])
                 need(acc and acc["kind"] == "liability", "信用卡付款方式应绑定负债账户")
@@ -490,12 +498,15 @@ def resolve(c, ident, decision, reason, changes):
             "不支持该修订",
         )
         r.update(changes)
+        r["manual_category"] = bool(changes.get("category"))
         jid = economic(c, row["profile"], r)
         status = "posted"
     c.execute(
         "UPDATE evidence SET status=?,reason=?,day=?,journal_id=? WHERE id=?",
         (status, reason, r.get("booked_on"), jid, ident),
     )
+    if decision == "post" and changes.get("category") and r.get("kind") == "expense":
+        settings.propose(c, jid, changes["category"], changes.get("essential"))
     channel_match.propagate(c, ident)
     if r.get("source"):
         channel_match.refresh(c)
@@ -547,4 +558,5 @@ def reclassify(c, ident, category, essential, reason):
         "reclassify",
         {"source_posting": ident, "journal": jid, "reason": reason},
     )
+    settings.propose(c, p["journal_id"], category, essential)
     return {"journal": jid}

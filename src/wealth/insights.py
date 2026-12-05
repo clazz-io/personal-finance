@@ -72,11 +72,35 @@ def period(c, d):
                 }
             )
         cursor = prior_month(cursor)
+
+    def components(left, right):
+        return dict(
+            c.execute(
+                """SELECT CASE WHEN j.kind='refund' THEN '退款冲减' ELSE '消费及其他费用' END,sum(p.amount)
+            FROM posting p JOIN journal j ON j.id=p.journal_id WHERE p.account='_expense' AND j.day BETWEEN ? AND ?
+            GROUP BY 1""",
+                (left, right),
+            )
+        )
+
+    current = components(start, d)
+    previous = components(*db.bounds(prev)) if changes is not None else {}
+    composition = [
+        {
+            "kind": key,
+            "amount_minor": current.get(key, 0),
+            "change_minor": current.get(key, 0) - previous.get(key, 0)
+            if changes is not None
+            else None,
+        }
+        for key in ("消费及其他费用", "退款冲减")
+    ]
     factors = cash_factors(c, start, d)
     return {
         "as_of": d,
         "report": r,
         "prior_month": prev,
+        "expense_components": composition,
         "expense_change_minor": changes,
         "category_change_minor": deltas,
         "history": history[::-1],

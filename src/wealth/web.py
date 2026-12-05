@@ -123,6 +123,25 @@ def create_app(path, login_secret, session_secret=None, *, workbench=False):
         try:
             with closing(db.connect(path, True)) as c:
                 c.execute("BEGIN")
+                if (
+                    workbench
+                    and not api
+                    and name in ("", "setup")
+                    and (
+                        name == "setup"
+                        or not c.execute(
+                            "SELECT 1 FROM config WHERE key='setup'"
+                        ).fetchone()
+                    )
+                ):
+                    m = month or date.today().isoformat()[:7]
+                    return HTMLResponse(
+                        frame(
+                            "账户初始化与来源",
+                            ledger_ui.setup_page(c, m, req.session["write_csrf"]),
+                            workbench=True,
+                        )
+                    )
                 if name.startswith("months/"):
                     report_month = name.split("/", 1)[1]
                     _, report_end = db.bounds(report_month)

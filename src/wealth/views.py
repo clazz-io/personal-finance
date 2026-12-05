@@ -211,6 +211,21 @@ def spending(v):
                 yuan(cats.get(k, 0)) + comparison,
             )
         )
+    parts.append(
+        table(
+            ["净支出构成", "本期", "较上月"],
+            [
+                (
+                    x["kind"],
+                    yuan(x["amount_minor"]),
+                    signed(x["change_minor"])
+                    if x["change_minor"] is not None
+                    else "待比较",
+                )
+                for x in v["expense_components"]
+            ],
+        )
+    )
     return section("支出变化与来源", "".join(parts))
 
 

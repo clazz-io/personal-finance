@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import channel_match, db, exports, imports, insights, reports, views
+from . import channel_match, db, exports, imports, insights, reports, settings, views
 from .quarter import FIXTURES
 from .views import frame, issues, label, link, safe, section, table, yuan
 
@@ -50,6 +50,98 @@ def form(action, m, csrf, fields, button):
     )
 
 
+def setup_page(c, m, csrf):
+    start, _ = db.bounds(m)
+    sources = list(exports.NAMES.items())
+
+    def profile_fields(config):
+        return (
+            field(
+                "owner",
+                "资金归属（家庭或成员别名）",
+                config.get("owner", "家庭"),
+                required=True,
+            )
+            + "<label>账单来源"
+            + options("source", sources, config.get("source"))
+            + "</label>"
+            + '<label>钱包付款方式映射，每行填 付款方式=扣款账户<textarea name="bindings">'
+            + safe(
+                "\n".join(k + "=" + v for k, v in config.get("bindings", {}).items())
+            )
+            + "</textarea></label>"
+        )
+
+    new = (
+        field("account", "账户别名（英文字母开头）", required=True)
+        + "<label>类型"
+        + options("kind", [("asset", "资产"), ("liability", "负债")])
+        + "</label>"
+    )
+    new += field("opening_day", "建账日", start, "date", True) + field(
+        "opening", "建账日交易前的余额（元，欠款填正数）", "0", required=True
+    )
+    new += (
+        '<label><input type="checkbox" name="liquid" value="yes">可动用现金</label>'
+        + profile_fields({})
+    )
+    body = section(
+        "建立账户",
+        "<p>先建扣款的银行卡，再建钱包。每户分别填写独立账单的起点。</p>"
+        + form("account-create", m, csrf, new, "创建账户"),
+    )
+    for a in c.execute(
+        "SELECT id FROM account WHERE kind IN ('asset','liability') ORDER BY id"
+    ):
+        config = settings.profile(c, a[0])
+        body += section(
+            "账户 " + a[0],
+            form(
+                "account-profile",
+                m,
+                csrf,
+                hidden("account", a[0]) + profile_fields(config),
+                "保存归属与来源",
+            ),
+        )
+    return body + link("进入账务工作台", "/workbench", month=m)
+
+
+def rule_forms(c, m, csrf):
+    items = [
+        (r["id"], dict(r))
+        for r in c.execute("SELECT * FROM rule ORDER BY priority DESC,id")
+    ]
+    items += [
+        (r["key"], json.loads(r["value"]))
+        for r in c.execute("SELECT * FROM config WHERE key LIKE 'proposal:%'")
+    ]
+    controls = ""
+    for ident, v in [*items, ("", {})]:
+        controls += form(
+            "rule-save",
+            m,
+            csrf,
+            hidden("ident", ident)
+            + field("pattern", "商户或摘要关键词", v.get("pattern", ""), required=True)
+            + field("category", "费用类别", v.get("category", ""), required=True)
+            + options(
+                "essential", [("1", "必要"), ("0", "可选")], str(v.get("essential", 1))
+            )
+            + field("priority", "优先级", v.get("priority", 100), "number", True),
+            "确认建议规则" if ident.startswith("proposal:") else "保存规则",
+        )
+        if ident:
+            controls += form(
+                "rule-remove",
+                m,
+                csrf,
+                hidden("ident", ident),
+                "忽略建议" if ident.startswith("proposal:") else "停用规则",
+            )
+    return "<details><summary>分类规则与待确认建议</summary>" + controls + "</details>"
+
+
 def workspace(c, m, csrf, sample=None):
     start, end = db.bounds(m)
     accounts = [
@@ -59,11 +151,13 @@ def workspace(c, m, csrf, sample=None):
             (end,),
         )
     ]
-    db.need(accounts, "请先建立需要对账的账户")
+    if not accounts:
+        return setup_page(c, m, csrf)
     locked = c.execute(
         "SELECT version FROM closed WHERE month=? AND active=1", (m,)
     ).fetchone()
     body = f'<form class="controls"><label>办理月份<input name="month" type="month" required value="{m}"></label><button>切换月份</button></form>'
+    body += link("账户、归属与账单来源", "/setup", month=m)
     if locked:
         return body + section(
             "本月已结",
@@ -142,7 +236,7 @@ def workspace(c, m, csrf, sample=None):
                 )
                 queue += form("resolve", m, csrf, fields, "确认关联，不再记账")
             else:
-                queue += "<p>暂无可关联凭证，请先导入对应信用卡明细，或核实付款方式与账期。</p>"
+                queue += "<p>暂无可关联凭证，请先导入对应银行卡明细，或核实付款方式与账期。</p>"
             queue += form(
                 "resolve",
                 m,
@@ -301,6 +395,14 @@ def workspace(c, m, csrf, sample=None):
             ],
         ),
     )
+    body += rule_forms(c, m, csrf)
+    body += form(
+        "inventory-review",
+        m,
+        csrf,
+        field("basis", "核对家庭全部现金、负债及付款计划的依据", required=True),
+        "确认本期盘点",
+    )
     body += section(
         "确认月结",
         form(
@@ -380,6 +482,14 @@ def import_effects(c, batch):
             (batch,),
         )
     ]
+    by_journal = {}
+    for row in c.execute(
+        """SELECT DISTINCT p.id,p.journal_id,p.account,p.category,p.essential,p.amount,p.member FROM posting p JOIN evidence e ON e.journal_id=p.journal_id WHERE e.batch=? ORDER BY p.id""",
+        (batch,),
+    ):
+        by_journal.setdefault(row["journal_id"], []).append(dict(row))
+    for r in detail:
+        r["postings"] = by_journal.get(r["journal_id"], [])
     linked = [
         dict(row)
         for row in c.execute(
@@ -449,7 +559,10 @@ def register(app, path, enabled):
                     )
                     funding = f.get("funding", "")
                     bill = exports.read(
-                        raw, month=m, bindings=exports.funding_map(funding.splitlines())
+                        raw,
+                        month=m,
+                        bindings=settings.profile(c, profile).get("bindings", {})
+                        | exports.funding_map(funding.splitlines()),
                     )
                     checksum, rows = bill.checksum, bill.rows
                     db.need(
@@ -493,6 +606,7 @@ def register(app, path, enabled):
                                     "说明",
                                     "付款方式",
                                     "金额（元）",
+                                    "费用类别",
                                     "状态 / 原因",
                                 ],
                                 [
@@ -502,6 +616,13 @@ def register(app, path, enabled):
                                         r["description"],
                                         r.get("payment_method", "") or "—",
                                         r["amount"],
+                                        "、".join(
+                                            x["category"]
+                                            for x in v["postings"]
+                                            if x["account"] == "_expense"
+                                            and x["category"]
+                                        )
+                                        or "—",
                                         statuses.get(v["status"], v["status"])
                                         + (" · " + v["reason"] if v["reason"] else ""),
                                     )
@@ -543,7 +664,58 @@ def register(app, path, enabled):
                         )
                 else:
                     with db.tx(c):
-                        if action == "resolve":
+                        if action in ("account-create", "account-profile"):
+                            a = f["account"].strip()
+                            if action == "account-create":
+                                account = {
+                                    "id": a,
+                                    "kind": f["kind"],
+                                    "opening_day": f["opening_day"],
+                                    "opening_minor": db.minor(f["opening"]),
+                                    "statement_required": True,
+                                    "liquid": f.get("liquid") == "yes",
+                                }
+                                if not c.execute(
+                                    "SELECT 1 FROM config WHERE key='setup'"
+                                ).fetchone():
+                                    db.setup(c, {"accounts": [account]})
+                                else:
+                                    db.account_add(c, account)
+                            settings.set_profile(
+                                c,
+                                a,
+                                f["owner"],
+                                f["source"],
+                                exports.funding_map(f.get("bindings", "").splitlines()),
+                            )
+                            return RedirectResponse("/setup?month=" + m, 303)
+                        elif action == "rule-save":
+                            settings.maintain_rule(
+                                c,
+                                f["ident"],
+                                f["pattern"],
+                                f["category"],
+                                f["essential"],
+                                int(f["priority"]),
+                            )
+                        elif action == "rule-remove":
+                            ident = f["ident"]
+                            if ident.startswith("proposal:"):
+                                c.execute("DELETE FROM config WHERE key=?", (ident,))
+                            else:
+                                c.execute("DELETE FROM rule WHERE id=?", (ident,))
+                            db.audit(c, "rule_removed", {"id": ident})
+                        elif action == "inventory-review":
+                            reports.record_statements(
+                                c,
+                                {
+                                    "statements": [],
+                                    "plan_reviews": [
+                                        {"as_of": end, "basis": f["basis"]}
+                                    ],
+                                },
+                            )
+                        elif action == "resolve":
                             row = c.execute(
                                 "SELECT day FROM evidence WHERE id=? AND status='review'",
                                 (int(f["id"]),),

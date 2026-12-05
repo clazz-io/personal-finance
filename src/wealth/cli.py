@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
-from . import channel_match, db, exports, imports, reports, wealth
+from . import channel_match, db, exports, imports, reports, settings, wealth
 
 FIXTURES = Path(__file__).with_name("examples") / "synthetic" / "april"
 
@@ -138,12 +138,13 @@ def run_db(c, a):
             c, a.account, db.digest(db.packed(entry).encode()), [entry]
         )
     elif action.startswith("import "):
-        bill = exports.read_path(
-            a.file, month=a.month, bindings=exports.funding_map(a.funding)
-        )
         profile = a.profile
         if not imports.lookup(c, profile) and profile.endswith("-demo"):
             profile = profile.removesuffix("-demo")
+        bindings = settings.profile(c, profile).get(
+            "bindings", {}
+        ) | exports.funding_map(a.funding)
+        bill = exports.read_path(a.file, month=a.month, bindings=bindings)
         return {
             **imports.apply(c, profile, bill.checksum, bill.rows),
             "format": bill.source,
