@@ -44,6 +44,7 @@ def classify(c,r):
 
 def economic(c,profile,r):
     d=day(r["booked_on"])
+    need(lookup(c,profile),"来源须为已登记经济账户")
     need(not r.get("error"),"输入行结构异常")
     need(r["currency"]=="CNY","异币或缺币种")
     n=minor(r["amount"])
@@ -105,7 +106,7 @@ def economic(c,profile,r):
         family,leg="advance",kind
     elif kind in ("broker_transfer","loan","repay"):
         if kind=="broker_transfer":
-            need(ref,"划拨需有到账回执号或复核")
+            need(ref and not c.execute("SELECT 1 FROM journal WHERE kind='broker_transfer' AND reference=?",(ref,)).fetchone(),"划拨回执号缺失或重复")
             other=[line("_clearing",-n)]
         else:
             need(peer!=profile and lookup(c,peer) and lookup(c,peer)["kind"]=="liability","缺贷款账户")

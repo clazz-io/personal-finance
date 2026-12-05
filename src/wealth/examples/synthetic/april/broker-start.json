@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "source": "investment-system.synthetic",
+  "account_ref": "broker-demo",
+  "as_of": "2026-03-31",
+  "known_at": "2026-03-31T14:00:00Z",
+  "revision": 1,
+  "currency": "CNY",
+  "mode": "components",
+  "quality": "complete",
+  "reason_codes": [],
+  "cash_minor": 50000,
+  "securities_market_value_minor": 150000,
+  "debt_minor": 40000,
+  "net_asset_minor": 160000
+}

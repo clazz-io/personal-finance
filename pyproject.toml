@@ -17,4 +17,4 @@ dev = ["httpx>=0.27,<1"]
 wealth = "wealth.cli:main"
 
 [tool.setuptools.package-data]
-wealth = ["schema.sql", "examples/synthetic/april/*.csv", "examples/synthetic/april/*.json"]
+wealth = ["*.sql", "examples/synthetic/april/*.csv", "examples/synthetic/april/*.json"]

@@ -4,7 +4,7 @@ import json
 import os
 import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -82,7 +82,7 @@ def init(path, currency="CNY", timezone_name="Asia/Shanghai"):
     try:
         c = connect(path)
         try:
-            c.executescript("BEGIN IMMEDIATE;\n" + Path(__file__).with_name("schema.sql").read_text())
+            c.executescript("BEGIN IMMEDIATE;\n" + Path(__file__).with_name("schema.sql").read_text() + "\n" + Path(__file__).with_name("migration2.sql").read_text())
             c.executemany("INSERT INTO config VALUES(?,?)", [("currency", currency), ("timezone", timezone_name)])
             for k in ("income", "expense", "equity", "clearing", "transit"):
                 c.execute("INSERT INTO account(id,kind,opening_day) VALUES(?,?,'0001-01-01')", ("_"+k,k))
@@ -124,6 +124,9 @@ def account_add(c,a):
     writable(c,d)
     need(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}",a["id"]), "使用账户别名")
     need(a["kind"] in ("asset","liability"), "账户类型错误")
+    registered = c.execute("SELECT value FROM config WHERE key='investment_accounts'").fetchone()
+    need(not registered or a["id"] not in json.loads(registered[0]), "券商账户已由投资域覆盖")
+    need(not a.get("liquid") or a["kind"]=="asset", "流动储备限资产账户")
     c.execute("INSERT INTO account VALUES(?,?,?,?,?)",(a["id"],a["kind"],d,bool(a.get("statement_required")),bool(a.get("liquid"))))
     n=a.get("opening_minor",0)
     need(type(n) is int, "期初应为整数分")
@@ -134,6 +137,9 @@ def account_add(c,a):
 
 def setup(c,obj):
     need(not c.execute("SELECT 1 FROM config WHERE key='setup'").fetchone(),"已完成初始设置")
+    brokers=obj.get("investment_accounts",[])
+    need(isinstance(brokers,list) and all(isinstance(k,str) and k for k in brokers) and len(set(brokers))==len(brokers),"投资账户别名重复或无效")
+    need(not set(brokers).intersection(a["id"] for a in obj["accounts"]),"同一经济账户不能由财务和投资重复登记")
     for a in obj["accounts"]:
         account_add(c,a)
     for rule in obj.get("rules",[]):
@@ -165,3 +171,22 @@ def backup(path,target):
             raise
     finally:
         source.close()
+
+
+def migrate(path, target):
+    with closing(connect(path,True)) as src:
+        version=src.execute("PRAGMA user_version").fetchone()[0]
+    if version==2:
+        return {"version":2,"changed":False}
+    need(version==1,"未知财务数据库版本")
+    backup(path,target)
+    c=connect(path)
+    try:
+        with tx(c):
+            need(c.execute("PRAGMA user_version").fetchone()[0]==1,"库版本已变更")
+            for stmt in Path(__file__).with_name("migration2.sql").read_text().split(";"):
+                if stmt.strip():
+                    c.execute(stmt)
+        return {"version":2,"changed":True}
+    finally:
+        c.close()
