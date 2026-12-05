@@ -41,6 +41,18 @@ def record_statements(c, obj):
             (s["account"], start, end, s["opening_minor"], s["closing_minor"]),
         )
         months.add(start[:7])
+    for review in obj.get("plan_reviews", []):
+        d = day(review["as_of"])
+        writable(c, d)
+        need(
+            isinstance(review["basis"], str) and review["basis"].strip(),
+            "缺家庭负债及付款计划盘点依据",
+        )
+        audit(
+            c,
+            "plan_review",
+            {"as_of": d, "basis": review["basis"], "inventory": plan_inventory(c, d)},
+        )
     for t in obj.get("confirmations", []):
         need(
             t["kind"] in ("in_transit", "broker_received")
@@ -61,6 +73,14 @@ def record_statements(c, obj):
         {"months": sorted(months), "input_digest": digest(packed(obj).encode())},
     )
     return {m: reconcile(c, m) for m in sorted(months)}
+
+
+def opening_amount(c, account, start, end):
+    return c.execute(
+        """SELECT coalesce(sum(p.amount),0) FROM posting p JOIN journal j ON j.id=p.journal_id
+        WHERE p.account=? AND j.kind='opening' AND j.day BETWEEN ? AND ?""",
+        (account, start, end),
+    ).fetchone()[0]
 
 
 def reconcile(c, month, as_of=None):
@@ -88,6 +108,8 @@ def reconcile(c, month, as_of=None):
                 problems.append("账单区间断档或重叠")
             prior = (date.fromisoformat(s["start"]) - timedelta(days=1)).isoformat()
             opening = balance(c, key, prior) * sign
+            if s["start"] == a["opening_day"]:
+                opening += opening_amount(c, key, s["start"], s["start"]) * sign
             actual = balance(c, key, s["end"]) * sign
             if s["opening"] != opening or s["closing"] != actual:
                 problems.append("期初或期末余额不符")
@@ -117,13 +139,13 @@ def reconcile(c, month, as_of=None):
     if pending:
         issues.append(f"待审凭证 {pending} 条")
     for t in c.execute(
-        """SELECT r.ref,SUM(r.amount) AS residual FROM relation r JOIN journal j ON j.id=r.journal_id
+        """SELECT r.ref,min(j.day) AS first_day,SUM(r.amount) AS residual FROM relation r JOIN journal j ON j.id=r.journal_id
                           WHERE r.kind='transfer' AND j.day<=? GROUP BY r.ref HAVING residual<>0""",
         (end,),
     ):
         proof = c.execute(
-            "SELECT 1 FROM confirmation WHERE kind='in_transit' AND ref=? AND day<=? AND amount=?",
-            (t["ref"], end, -t["residual"]),
+            "SELECT 1 FROM confirmation WHERE kind='in_transit' AND ref=? AND day BETWEEN ? AND ? AND amount=?",
+            (t["ref"], t["first_day"], end, -t["residual"]),
         ).fetchone()
         if not proof:
             issues.append("未核实在途：" + t["ref"])
@@ -191,7 +213,9 @@ def month_report(c, month, version=None, draft=False, as_of=None):
             rec["issues"].append("待分类支出需明确接受")
     prior = (date.fromisoformat(start) - timedelta(days=1)).isoformat()
     cash_change = sum(
-        balance(c, a[0], end) - balance(c, a[0], prior)
+        balance(c, a[0], end)
+        - balance(c, a[0], prior)
+        - opening_amount(c, a[0], start, end)
         for a in c.execute("SELECT id FROM account WHERE liquid=1")
     )
     return {
@@ -293,6 +317,50 @@ def obligations(c, as_of):
     ]
 
 
+def plan_inventory(c, d):
+    accounts = [
+        list(r)
+        for r in c.execute(
+            "SELECT id,kind,liquid,statement_required FROM account WHERE kind IN ('asset','liability') AND opening_day<=? ORDER BY id",
+            (d,),
+        )
+    ]
+    debts = {a[0]: balance(c, a[0], d) for a in accounts if a[1] == "liability"}
+    plans = [
+        {k: v for k, v in x.items() if k != "effective_on"} for x in obligations(c, d)
+    ]
+    return digest(packed([accounts, debts, plans]).encode())
+
+
+def safety_gaps(c, d, plans):
+    check = reconcile(c, d[:7], d)
+    gaps = list(check["issues"])
+    scope = c.execute(
+        "SELECT * FROM account WHERE opening_day<=? AND (liquid=1 OR kind='liability')",
+        (d,),
+    ).fetchall()
+    if not any(a["liquid"] for a in scope):
+        gaps.append("缺流动资金账户")
+    for a in scope:
+        key = a["id"]
+        if key not in check["accounts"]:
+            gaps.append(key + " 未纳入对账")
+        if a["kind"] == "liability" and (owed := -balance(c, key, d)) > 0:
+            active = [p for p in plans if p["account"] == key and p["amount"] > 0]
+            if not active or (
+                all(p["treatment"] == "reserve" for p in active)
+                and sum(p["amount"] for p in active) < owed
+            ):
+                gaps.append(key + " 欠款缺足额付款计划")
+    review = c.execute(
+        """SELECT details FROM audit WHERE action='plan_review' AND json_extract(details,'$.as_of')=? ORDER BY id DESC LIMIT 1""",
+        (d,),
+    ).fetchone()
+    if not review or json.loads(review[0])["inventory"] != plan_inventory(c, d):
+        gaps.append("缺当日家庭负债及付款计划盘点，或盘点后发生变更")
+    return gaps
+
+
 def reserve(c, as_of, monthly=None, extra=0, retained=0):
     day(as_of)
     need(
@@ -330,6 +398,7 @@ def reserve(c, as_of, monthly=None, extra=0, retained=0):
             cursor = cursor.replace(day=1) - timedelta(days=1)
         if len(nums) == 3:
             monthly = int((Decimal(sum(nums)) / 3).quantize(1, rounding=ROUND_HALF_UP))
+    gaps = safety_gaps(c, as_of, obs)
     available = cash - reserved
     burn = None if monthly is None else monthly + recurring + extra - retained
     return {
@@ -342,8 +411,13 @@ def reserve(c, as_of, monthly=None, extra=0, retained=0):
         "basis": origin,
         "burn_minor": burn,
         "immediate_gap_minor": max(-available, 0),
-        "months": ratio(max(available, 0), burn) if burn is not None else None,
-        "reason": "缺连续三个已结月或必要性标签"
+        "coverage_issues": gaps,
+        "months": ratio(max(available, 0), burn)
+        if burn is not None and not gaps
+        else None,
+        "reason": "；".join(gaps)
+        if gaps
+        else "缺连续三个已结月或必要性标签"
         if burn is None
         else "本情景无净消耗"
         if burn <= 0

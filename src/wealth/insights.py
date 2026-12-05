@@ -21,7 +21,7 @@ def cash_factors(c, start, end):
     factors = {}
     for p in c.execute(
         """SELECT p.account,p.amount,p.category,j.id FROM posting p JOIN journal j ON j.id=p.journal_id
-            JOIN account a ON a.id=p.account WHERE j.day BETWEEN ? AND ? AND a.liquid=0
+            JOIN account a ON a.id=p.account WHERE j.day BETWEEN ? AND ? AND a.liquid=0 AND j.kind<>'opening'
             ORDER BY j.day,j.id,p.id""",
         (start, end),
     ):
@@ -92,7 +92,7 @@ def outlook(c, d, monthly=None, extra=0, retained=0, shock=None, exposure=None):
     obligations = reports.obligations(c, d)
     rows = []
     shortage = None
-    if base["monthly_minor"] is not None:
+    if base["monthly_minor"] is not None and not base["coverage_issues"]:
         cash = base["cash_minor"]
         m = d[:7]
         current = date.fromisoformat(d)

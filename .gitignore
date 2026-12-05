@@ -15,3 +15,11 @@ exports/
 logs/
 *.log
 outputs/
+runtime/
+statements/
+*.ofx
+*.qif
+*.p12
+*.pem
+.wealth-login-*
+.wealth-backup-*

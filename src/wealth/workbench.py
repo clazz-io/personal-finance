@@ -651,7 +651,9 @@ def register(app, path, enabled):
                                 "statements": [
                                     {
                                         "account": a,
-                                        "start": start,
+                                        "start": max(
+                                            start, imports.lookup(c, a)["opening_day"]
+                                        ),
                                         "end": end,
                                         "opening_minor": db.minor(f["opening_" + a]),
                                         "closing_minor": db.minor(f["closing_" + a]),

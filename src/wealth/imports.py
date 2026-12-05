@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from . import channel_match
-from .db import audit, day, digest, line, minor, need, packed, post, writable
+from .db import audit, balance, day, digest, line, minor, need, packed, post, writable
 
 REQUIRED = {"external_id", "booked_on", "amount", "currency", "description"}
 OPTIONAL = {"kind", "ref", "category", "essential", "peer", "member"}
@@ -251,11 +251,13 @@ def economic(c, profile, r):
             interest = r.get("interest_minor", 0)
             need(
                 type(interest) is int
-                and 0 <= interest < abs(n)
+                and 0 <= interest <= abs(n)
                 and (kind == "repay" or not interest),
                 "还款拆分无效",
             )
-            other = [line(peer, -n - interest)]
+            if kind == "repay":
+                need(-n - interest <= -balance(c, peer, d), "偿还本金超过当日欠款")
+            other = [line(peer, -n - interest)] if -n != interest else []
             if interest:
                 other.append(line("_expense", interest, "利息", 1))
     else:

@@ -119,13 +119,13 @@ def overview(c, as_of, cutoff=None):
                 issues.append(f"{account} 估值已过期")
                 complete = False
     for t in c.execute(
-        """SELECT r.ref,sum(r.amount) residual FROM relation r JOIN journal j ON j.id=r.journal_id
+        """SELECT r.ref,min(j.day) AS first_day,sum(r.amount) residual FROM relation r JOIN journal j ON j.id=r.journal_id
                         WHERE r.kind='transfer' AND j.day<=? GROUP BY r.ref HAVING residual<>0""",
         (as_of,),
     ):
         if not c.execute(
-            "SELECT 1 FROM confirmation WHERE kind='in_transit' AND ref=? AND day<=? AND amount=?",
-            (t["ref"], as_of, -t["residual"]),
+            "SELECT 1 FROM confirmation WHERE kind='in_transit' AND ref=? AND day BETWEEN ? AND ? AND amount=?",
+            (t["ref"], t["first_day"], as_of, -t["residual"]),
         ).fetchone():
             issues.append("互转在途未确认：" + t["ref"])
             complete = False
