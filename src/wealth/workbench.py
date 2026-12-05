@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import db, imports, insights, reports, views
+from . import channel_match, db, exports, imports, insights, reports, views
 from .quarter import FIXTURES
 from .views import frame, issues, label, link, safe, section, table, yuan
 
@@ -89,9 +89,10 @@ def workspace(c, m, csrf, sample=None):
         + "</label>"
     )
     fields += (
-        '<label>选择本机 CSV<input type="file" id="csv-file" accept=".csv,text/csv"></label>'
+        '<label>选择账单文件<input type="file" id="csv-file" accept=".csv,.xlsx,.tsv,.txt"></label>'
+        + '<label>绑卡映射（每行一个）<textarea name="funding" rows="2" placeholder="合成银行信用卡(1234)=card"></textarea></label>'
         + hidden("upload", "")
-        + '<label style="width:100%">账单 CSV<textarea name="csv" rows="5" placeholder="粘贴通用 CSV 或选择文件">'
+        + '<label style="width:100%">账单文本或所选文件<textarea name="csv" rows="5" placeholder="粘贴通用 CSV 或选择文件">'
         + safe(raw)
         + '</textarea></label><script defer src="/local/import.js"></script>'
     )
@@ -106,7 +107,13 @@ def workspace(c, m, csrf, sample=None):
             + link("载入独立对账单", "/workbench", month=m, sample="statements")
             + "</p>",
         )
-    body += section("导入账单", form("preview", m, csrf, fields, "预览账单"))
+    body += section(
+        "导入账单",
+        '<p>支持微信、支付宝、人民币信用卡的 CSV 或 XLSX，以及通用 CSV。支付平台选钱包，信用卡选负债账户。映射使用导出文件内的付款方式原文及本地账户编号。</p><p class="sub">本地账户：'
+        + safe("、".join(accounts))
+        + "</p>"
+        + form("preview", m, csrf, fields, "预览账单"),
+    )
     reviews = c.execute(
         "SELECT * FROM evidence WHERE status='review' AND (day IS NULL OR day<=?) ORDER BY id",
         (end,),
@@ -114,6 +121,38 @@ def workspace(c, m, csrf, sample=None):
     queue = ""
     for r in reviews:
         rec = json.loads(r["payload"])
+        if rec.get("role") == "channel":
+            matches = channel_match.candidates(c, rec)
+            choices = [
+                (
+                    str(x["id"]),
+                    f"#{x['id']} · {x['profile']} · 交易 {x['trade_day']} / 入账 {x['day']} · {x['description']} · {x['bank_ref'] or '无银行流水号'} · {x['order'] or '无渠道订单号'}",
+                )
+                for x in matches
+            ]
+            queue += f"<h3>#{r['id']} · {safe(rec['description'])} · {safe(rec['amount'])} 元</h3><p>{safe(rec['trade_day'])} · 钱包订单 {safe(rec.get('network_id') or '无编号')} · 付款方式 {safe(rec['payment_method'])}。请依据原始凭证选择扣款记录。</p>"
+            if choices:
+                fields = (
+                    hidden("id", r["id"])
+                    + hidden("decision", "duplicate")
+                    + "<label>扣款凭证"
+                    + options("target", [("", "请选择"), *choices])
+                    + "</label>"
+                    + field("reason", "关联依据", required=True)
+                )
+                queue += form("resolve", m, csrf, fields, "确认关联，不再记账")
+            else:
+                queue += "<p>暂无可关联凭证，请先导入对应信用卡明细，或核实付款方式与账期。</p>"
+            queue += form(
+                "resolve",
+                m,
+                csrf,
+                hidden("id", r["id"])
+                + hidden("decision", "reject")
+                + field("reason", "排除依据", required=True),
+                "排除此凭证",
+            )
+            continue
         content = (
             hidden("id", r["id"])
             + "<label>决定"
@@ -333,6 +372,28 @@ async def submitted(req):
     return {k: v[0] for k, v in parsed.items()}
 
 
+def import_effects(c, batch):
+    detail = [
+        dict(row)
+        for row in c.execute(
+            "SELECT line,status,reason,journal_id FROM evidence WHERE batch=? ORDER BY line",
+            (batch,),
+        )
+    ]
+    linked = [
+        dict(row)
+        for row in c.execute(
+            """SELECT e.profile,e.line,e.external_id,e.journal_id
+        FROM evidence e JOIN evidence a ON a.journal_id=e.journal_id
+        WHERE a.batch=? AND a.status='posted' AND e.batch<>?
+        AND e.status='duplicate' AND json_extract(e.payload,'$.role')='channel'
+        ORDER BY e.id""",
+            (batch, batch),
+        )
+    ]
+    return detail, linked
+
+
 def simulation(c, profile, checksum, rows):
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as tmp:
         c.backup(tmp)
@@ -340,14 +401,7 @@ def simulation(c, profile, checksum, rows):
         tmp.execute("PRAGMA foreign_keys=ON")
         with db.tx(tmp):
             result = imports.apply(tmp, profile, checksum, rows)
-            detail = [
-                dict(r)
-                for r in tmp.execute(
-                    "SELECT line,status,reason FROM evidence WHERE batch=? ORDER BY line",
-                    (result["batch"],),
-                )
-            ]
-    return result, detail
+            return result, import_effects(tmp, result["batch"])
 
 
 def register(app, path, enabled):
@@ -359,7 +413,7 @@ def register(app, path, enabled):
         const f=file.files[0];if(!f)return;const area=file.form.elements.csv,raw=file.form.elements.upload,button=file.form.querySelector('button');
         raw.value='';if(f.size>700000){area.value='';alert('文件超过 700 KB');return}
         button.disabled=true;try{const bytes=new Uint8Array(await f.arrayBuffer());let binary='';for(const b of bytes)binary+=String.fromCharCode(b);
-        raw.value=btoa(binary);area.value=new TextDecoder().decode(bytes);area.oninput=()=>{raw.value=''};}catch{raw.value='';area.value='';alert('无法读取所选文件')}finally{button.disabled=false}
+        raw.value=btoa(binary);area.value="已选择："+f.name;area.oninput=()=>{raw.value=''};}catch{raw.value='';area.value='';alert('无法读取所选文件')}finally{button.disabled=false}
         };"""
         return Response(script, media_type="application/javascript")
 
@@ -390,8 +444,14 @@ def register(app, path, enabled):
                         if f.get("upload")
                         else f.get("csv", "").encode()
                     )
-                    db.need(0 < len(raw) <= FILE_LIMIT, "请选择有效的 CSV，最大 700 KB")
-                    checksum, rows = imports.parse_bytes(raw)
+                    db.need(
+                        0 < len(raw) <= FILE_LIMIT, "请选择有效的账单文件，最大 700 KB"
+                    )
+                    funding = f.get("funding", "")
+                    bill = exports.read(
+                        raw, month=m, bindings=exports.funding_map(funding.splitlines())
+                    )
+                    checksum, rows = bill.checksum, bill.rows
                     db.need(
                         rows
                         and all(
@@ -403,17 +463,20 @@ def register(app, path, enabled):
                     def seal(plan):
                         return hmac.digest(
                             signing_key,
-                            db.packed([csrf, m, profile, checksum, plan]).encode(),
+                            db.packed(
+                                [csrf, m, profile, checksum, funding, plan]
+                            ).encode(),
                             "sha256",
                         ).hex()
 
                     if action == "preview":
-                        result, detail = simulation(c, profile, checksum, rows)
-                        plan = [[r["status"], r["reason"]] for r in detail]
+                        _, plan = simulation(c, profile, checksum, rows)
+                        detail, linked = plan
                         fields = (
                             hidden("profile", profile)
                             + hidden("upload", base64.b64encode(raw).decode())
                             + hidden("proof", seal(plan))
+                            + hidden("funding", funding)
                         )
                         statuses = {
                             "posted": "可入账",
@@ -421,20 +484,46 @@ def register(app, path, enabled):
                             "duplicate": "重复凭证",
                             "rejected": "已驳回",
                         }
-                        preview = table(
-                            ["行", "日期", "说明", "金额（元）", "状态 / 原因"],
-                            [
-                                (
-                                    v["line"],
-                                    r["booked_on"],
-                                    r["description"],
-                                    r["amount"],
-                                    statuses.get(v["status"], v["status"])
-                                    + (" · " + v["reason"] if v["reason"] else ""),
-                                )
-                                for v, r in zip(detail, rows, strict=True)
-                            ],
+                        preview = (
+                            f"<p>{exports.NAMES[bill.source]} · 当前账期 {m} · {len(rows)} 行；其他月份 {bill.outside} 行未纳入。</p>"
+                            + table(
+                                [
+                                    "来源行",
+                                    "入账日",
+                                    "说明",
+                                    "付款方式",
+                                    "金额（元）",
+                                    "状态 / 原因",
+                                ],
+                                [
+                                    (
+                                        v["line"],
+                                        r["booked_on"],
+                                        r["description"],
+                                        r.get("payment_method", "") or "—",
+                                        r["amount"],
+                                        statuses.get(v["status"], v["status"])
+                                        + (" · " + v["reason"] if v["reason"] else ""),
+                                    )
+                                    for v, r in zip(detail, rows, strict=True)
+                                ],
+                            )
                         )
+                        if linked:
+                            preview += section(
+                                "关联到本批扣款的既有渠道凭证",
+                                table(
+                                    ["钱包", "来源行", "渠道订单号"],
+                                    [
+                                        (
+                                            x["profile"],
+                                            x["line"],
+                                            x["external_id"] or "—",
+                                        )
+                                        for x in linked
+                                    ],
+                                ),
+                            )
                         return HTMLResponse(
                             frame(
                                 "账单预览",
@@ -447,13 +536,7 @@ def register(app, path, enabled):
                         )
                     with db.tx(c):
                         result = imports.apply(c, profile, checksum, rows)
-                        plan = [
-                            list(r)
-                            for r in c.execute(
-                                "SELECT status,reason FROM evidence WHERE batch=? ORDER BY line",
-                                (result["batch"],),
-                            )
-                        ]
+                        plan = import_effects(c, result["batch"])
                         db.need(
                             hmac.compare_digest(f.get("proof", ""), seal(plan)),
                             "预览已变化，请重新预览",

@@ -1,0 +1,3 @@
+external_id,booked_on,amount,currency,description,kind,peer,ref
+SYN-I,2026-08-02,3000,CNY,合成工资,income,,
+SYN-BR,2026-08-15,-100,CNY,合成卡款还款,card_payment,card,SYN-PAY-AUG

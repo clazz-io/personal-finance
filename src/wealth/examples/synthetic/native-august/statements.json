@@ -1,0 +1,33 @@
+{
+  "synthetic": true,
+  "statements": [
+    {
+      "account": "bank",
+      "start": "2026-08-01",
+      "end": "2026-08-31",
+      "opening_minor": 200000,
+      "closing_minor": 490000
+    },
+    {
+      "account": "wx",
+      "start": "2026-08-01",
+      "end": "2026-08-31",
+      "opening_minor": 50000,
+      "closing_minor": 48150
+    },
+    {
+      "account": "ali",
+      "start": "2026-08-01",
+      "end": "2026-08-31",
+      "opening_minor": 30000,
+      "closing_minor": 28000
+    },
+    {
+      "account": "card",
+      "start": "2026-08-01",
+      "end": "2026-08-31",
+      "opening_minor": 10000,
+      "closing_minor": 18610
+    }
+  ]
+}

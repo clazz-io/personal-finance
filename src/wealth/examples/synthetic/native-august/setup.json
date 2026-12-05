@@ -1,0 +1,47 @@
+{
+  "synthetic": true,
+  "accounts": [
+    {
+      "id": "bank",
+      "kind": "asset",
+      "liquid": true,
+      "statement_required": true,
+      "opening_day": "2026-07-31",
+      "opening_minor": 200000
+    },
+    {
+      "id": "wx",
+      "kind": "asset",
+      "liquid": true,
+      "statement_required": true,
+      "opening_day": "2026-07-31",
+      "opening_minor": 50000
+    },
+    {
+      "id": "ali",
+      "kind": "asset",
+      "liquid": true,
+      "statement_required": true,
+      "opening_day": "2026-07-31",
+      "opening_minor": 30000
+    },
+    {
+      "id": "card",
+      "kind": "liability",
+      "liquid": false,
+      "statement_required": true,
+      "opening_day": "2026-07-31",
+      "opening_minor": 10000
+    }
+  ],
+  "rules": [
+    {
+      "id": "synthetic-breakfast",
+      "pattern": "合成早餐",
+      "category": "餐饮",
+      "essential": 1,
+      "priority": 100,
+      "version": 1
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import os
 import sqlite3
@@ -7,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
-from . import db, imports, reports, wealth
+from . import channel_match, db, exports, imports, reports, wealth
 
 FIXTURES = Path(__file__).with_name("examples") / "synthetic" / "april"
 
@@ -67,7 +68,9 @@ def build_parser():
     cmd("opening set", "account", "minor")
     cmd("entry add", "account", "file")
     for action in ("commit", "preview"):
-        cmd("import " + action, "profile", "file")
+        cmd("import " + action, "profile", "file", "month?").add_argument(
+            "--funding", action="append", default=[], metavar="付款方式=账户"
+        )
     cmd("review list", "month?")
     cmd("review reclassify", "id", "category", "essential", "reason")
     cmd("review resolve", "id", "decision", "reason", "changes?")
@@ -99,7 +102,9 @@ def build_parser():
     cmd("export month", "month", "to")
     cmd("backup", "to")
     cmd("restore", "to-new")
-    cmd("demo", "out").add_argument("--quarter", action="store_true")
+    demo_mode = cmd("demo", "out").add_mutually_exclusive_group()
+    demo_mode.add_argument("--quarter", action="store_true")
+    demo_mode.add_argument("--native-bills", action="store_true")
     return root
 
 
@@ -133,21 +138,44 @@ def run_db(c, a):
             c, a.account, db.digest(db.packed(entry).encode()), [entry]
         )
     elif action.startswith("import "):
-        checksum, rows = imports.parse(a.file)
+        bill = exports.read_path(
+            a.file, month=a.month, bindings=exports.funding_map(a.funding)
+        )
         profile = a.profile
         if not imports.lookup(c, profile) and profile.endswith("-demo"):
             profile = profile.removesuffix("-demo")
-        return imports.apply(c, profile, checksum, rows)
+        return {
+            **imports.apply(c, profile, bill.checksum, bill.rows),
+            "format": bill.source,
+            "outside_month": bill.outside,
+        }
     elif action == "review list":
         cond = " AND (day IS NULL OR substr(day,1,7)=?)" if a.month else ""
-        return [
-            dict(r)
-            for r in c.execute(
-                "SELECT id,profile,day,reason,line FROM evidence WHERE status='review'"
-                + cond,
-                [a.month] if a.month else [],
-            )
-        ]
+        result = []
+        for r in c.execute(
+            "SELECT id,profile,day,reason,line,payload FROM evidence WHERE status='review'"
+            + cond,
+            [a.month] if a.month else [],
+        ):
+            item = dict(r)
+            data = json.loads(item.pop("payload"))
+            if data.get("source"):
+                item.update(
+                    {
+                        k: data.get(k, "")
+                        for k in (
+                            "description",
+                            "external_id",
+                            "payment_method",
+                            "amount",
+                            "currency",
+                        )
+                    }
+                )
+            if data.get("role") == "channel":
+                item["candidates"] = channel_match.candidates(c, data)
+            result.append(item)
+        return result
     elif action == "review resolve":
         return imports.resolve(
             c, a.id, a.decision, a.reason, load(a.changes) if a.changes else {}
@@ -290,6 +318,10 @@ def demo(target):
 
 def execute(a):
     if a.action == "demo":
+        if a.native_bills:
+            from .native_demo import run
+
+            return run(a.out)
         result = demo(a.out)
         if a.quarter:
             from .insights import period
@@ -352,6 +384,7 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False, indent=None if a.json else 2))
         return 0
     except (
+        csv.Error,
         ValueError,
         KeyError,
         TypeError,

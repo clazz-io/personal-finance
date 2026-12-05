@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 
+from . import channel_match
 from .db import audit, day, digest, line, minor, need, packed, post, writable
 
 REQUIRED = {"external_id", "booked_on", "amount", "currency", "description"}
@@ -16,7 +17,7 @@ def parse(path):
     return parse_bytes(path.read_bytes())
 
 
-def parse_bytes(raw):
+def parse_bytes(raw, *, with_lines=False):
     need(len(raw) <= 8_000_000, "账单过大")
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
     fields = reader.fieldnames or []
@@ -29,6 +30,8 @@ def parse_bytes(raw):
         normalized = {k: (r.get(k) or "").strip() for k in REQUIRED | OPTIONAL}
         if None in r or any(len(v) > 1024 for v in normalized.values()):
             normalized["error"] = "列数或字段长度异常"
+        if with_lines:
+            normalized["_line"] = reader.line_num
         rows.append(normalized)
     return digest(raw), rows
 
@@ -58,6 +61,10 @@ def classify(c, r):
 
 
 def economic(c, profile, r):
+    need(
+        r.get("role") not in ("channel", "unmapped", "ignored"),
+        "渠道凭证不能在钱包再次入账；请核对资金来源或关联扣款凭证",
+    )
     d = day(r["booked_on"])
     need(lookup(c, profile), "来源须为已登记经济账户")
     need(not r.get("error"), "输入行结构异常")
@@ -162,7 +169,7 @@ def economic(c, profile, r):
     elif kind in ("transfer", "card_payment"):
         need(ref and peer != profile and lookup(c, peer), "互转需要配对号与另一账户")
         related = c.execute(
-            """SELECT r.leg,r.amount,p.account FROM relation r JOIN posting p ON p.journal_id=r.journal_id
+            """SELECT r.leg,r.amount,p.account,r.journal_id FROM relation r JOIN posting p ON p.journal_id=r.journal_id
         WHERE r.kind='transfer' AND r.ref=? AND p.account<>'_transit'""",
             (ref,),
         ).fetchall()
@@ -180,10 +187,19 @@ def economic(c, profile, r):
             WHERE t.kind='transfer' AND t.ref=? AND e.status='posted' LIMIT 1""",
                 (ref,),
             ).fetchone()
-            need(
-                source and json.loads(source[0]).get("peer") == profile,
-                "互转目的账户不符",
+            recorded = c.execute(
+                """SELECT json_extract(details,'$.peer') FROM audit WHERE action='transfer_peer'
+                AND json_extract(details,'$.journal')=? LIMIT 1""",
+                (related[0]["journal_id"],),
+            ).fetchone()
+            expected_peer = (
+                recorded[0]
+                if recorded
+                else json.loads(source[0]).get("peer")
+                if source
+                else None
             )
+            need(expected_peer == profile, "互转目的账户不符")
         family = "transfer"
         other = [line("_transit", -n)]
     elif kind in ("advance", "reimbursement", "writeoff"):
@@ -253,6 +269,8 @@ def economic(c, profile, r):
             "INSERT INTO relation VALUES(?,?,?,?,?)",
             (family, ref, jid, relation_amount, leg),
         )
+    if family == "transfer":
+        audit(c, "transfer_peer", {"journal": jid, "peer": peer})
     if rule:
         audit(c, "classification", {"journal": jid, "rule": rule})
     return jid
@@ -260,17 +278,51 @@ def economic(c, profile, r):
 
 def apply(c, profile, checksum, rows):
     need(lookup(c, profile), "未知导入账户")
+    source = rows[0].get("source") if rows else None
+    mapping = MAPPING
+    if source:
+        need(
+            lookup(c, profile)["kind"]
+            == ("liability" if source == "card" else "asset"),
+            "信用卡请选择负债账户，支付平台请选择该平台的钱包资产账户",
+        )
+        mapping = source + "/v1"
+        need(
+            not c.execute(
+                "SELECT 1 FROM batch WHERE digest=? AND mapping=? AND profile<>?",
+                (checksum, mapping, profile),
+            ).fetchone(),
+            "同份来源账单已导入另一账户，请核对归属",
+        )
+        for row in rows:
+            if row.get("peer") and "信用卡" in row.get("payment_method", ""):
+                acc = lookup(c, row["peer"])
+                need(acc and acc["kind"] == "liability", "信用卡付款方式应绑定负债账户")
+        for peer in {r.get("peer") for r in rows if r.get("peer")}:
+            need(peer != profile and lookup(c, peer), "绑定扣款账户不存在或与钱包相同")
     old = c.execute(
         "SELECT id FROM batch WHERE profile=? AND digest=? AND mapping=?",
-        (profile, checksum, MAPPING),
+        (profile, checksum, mapping),
     ).fetchone()
     if old:
         return summary(c, old[0], True)
     bid = c.execute(
         "INSERT INTO batch(profile,digest,mapping) VALUES(?,?,?)",
-        (profile, checksum, MAPPING),
+        (profile, checksum, mapping),
     ).lastrowid
-    for index, r in enumerate(rows, 2):
+    numbered = enumerate(rows, 2)
+    if source:
+        # Exports are often newest first. Resolve original purchases before refunds,
+        # while retaining physical statement row numbers for the preview and audit.
+        numbered = sorted(
+            numbered,
+            key=lambda pair: (pair[1]["booked_on"], pair[1].get("kind") == "refund"),
+        )
+    for index, original in numbered:
+        r = dict(original)
+        index = r.pop("_line", index)
+        if source and r.get("ref"):
+            r["ref"] = profile + "|" + r["ref"]
         eid = r.get("external_id") or None
         payload = packed(r)
         normalized_minor = None
@@ -289,8 +341,9 @@ def apply(c, profile, checksum, rows):
             ).encode()
         )
         origin = c.execute(
-            "SELECT id,payload,journal_id FROM evidence WHERE profile=? AND external_id=? AND status='posted'",
-            (profile, eid),
+            """SELECT id,payload,journal_id FROM evidence WHERE profile=? AND external_id=?
+               AND (status='posted' OR ? IS NOT NULL) ORDER BY (status='posted') DESC,id LIMIT 1""",
+            (profile, eid, source),
         ).fetchone()
         try:
             d = day(r["booked_on"])
@@ -313,6 +366,12 @@ def apply(c, profile, checksum, rows):
             status, reason, jid = "duplicate", "绑定账户直付的订单凭证", channel[0]
         elif origin and origin["payload"] == payload:
             status, reason, jid = "duplicate", "相同来源凭证", origin["journal_id"]
+        elif r.get("role") == "ignored" and not origin:
+            status, reason, jid = (
+                "rejected",
+                "来源显示未成交：" + r["source_status"],
+                None,
+            )
         else:
             if d:
                 writable(c, d)
@@ -320,6 +379,14 @@ def apply(c, profile, checksum, rows):
             c.execute("SAVEPOINT econ")
             try:
                 need(not origin, "同号内容变更")
+                if eid and source in {"wechat", "alipay"}:
+                    need(
+                        not c.execute(
+                            "SELECT 1 FROM evidence WHERE external_id=? AND profile<>? LIMIT 1",
+                            (eid, profile),
+                        ).fetchone(),
+                        "平台订单已出现在另一账户，请核对归属",
+                    )
                 need(
                     eid
                     or not c.execute(
@@ -328,6 +395,9 @@ def apply(c, profile, checksum, rows):
                     ).fetchone(),
                     "无编号相似交易",
                 )
+                need(not r.get("needs_check"), r.get("needs_check"))
+                if r.get("role") == "channel":
+                    raise ValueError(channel_match.AWAITING)
                 jid = economic(c, profile, r)
             except ValueError as e:
                 c.execute("ROLLBACK TO econ")
@@ -338,6 +408,8 @@ def apply(c, profile, checksum, rows):
             "INSERT INTO evidence(batch,line,profile,external_id,fingerprint,payload,day,status,reason,journal_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (bid, index, profile, eid, fp, payload, d, status, reason, jid),
         )
+    if source:
+        channel_match.refresh(c)
     return summary(c, bid, False)
 
 
@@ -387,6 +459,11 @@ def resolve(c, ident, decision, reason, changes):
             and match["currency"] == r["currency"],
             "重复凭证金额或币种不符",
         )
+        if r.get("role") == "channel":
+            need(
+                any(x["id"] == target["id"] for x in channel_match.candidates(c, r)),
+                "所选凭证与扣款账户、日期、币种、金额或订单号不一致",
+            )
         writable(c, row["day"] or target["day"])
         status, jid = "duplicate", target["journal_id"]
     elif decision == "reject":
@@ -417,6 +494,9 @@ def resolve(c, ident, decision, reason, changes):
         "UPDATE evidence SET status=?,reason=?,day=?,journal_id=? WHERE id=?",
         (status, reason, r.get("booked_on"), jid, ident),
     )
+    channel_match.propagate(c, ident)
+    if r.get("source"):
+        channel_match.refresh(c)
     audit(
         c,
         "review",
